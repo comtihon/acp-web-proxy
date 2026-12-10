@@ -132,6 +132,9 @@ describe("broker forwarder", () => {
   it("recognises carrier broker URLs only", () => {
     expect(isBrokerUrl("https://c.example/mcp/proxy/jira")).toBe(true);
     expect(isBrokerUrl("http://svc:8000/llm-proxy/anthropic")).toBe(true);
+    expect(isBrokerUrl("https://c.example/mcp/brain")).toBe(true);
+    expect(isBrokerUrl("https://c.example/mcp/brain/")).toBe(true);
+    expect(isBrokerUrl("https://c.example/mcp/brainstorm")).toBe(false);
     expect(isBrokerUrl("https://c.example/api/v1/mcp/datasources")).toBe(false);
     expect(isBrokerUrl("file:///mcp/proxy/x")).toBe(false);
     expect(isBrokerUrl(42)).toBe(false);
@@ -196,12 +199,17 @@ describe("broker forwarder", () => {
     await fetch(fwd.localUrl(`${carrier.origin}/mcp/proxy/jira`)!, { method: "POST", headers: { authorization: "Bearer grant-a" }, body: "{}" });
     await fetch(fwd.localUrl(`${carrier.origin}/llm-proxy/anthropic`)! + "/v1/messages?beta=true", { method: "POST", headers: { "x-api-key": "grant-b" }, body: "{}" });
     await fetch(fwd.localUrl(`${carrier.origin}/mcp/proxy/jira`)!); // no grant: no proof
+    await fetch(fwd.localUrl(`${carrier.origin}/mcp/brain`)!, { method: "POST", headers: { authorization: "Bearer brg1.grant-c" }, body: "{}" });
     expect(carrier.seen[2].headers["x-carrier-proof"]).toBeUndefined();
+    expect(carrier.seen[3].url).toBe("/mcp/brain");
     const results = carrierVerify([
       { proof: carrier.seen[0].headers["x-carrier-proof"], token: "grant-a", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/mcp/proxy/jira` },
       { proof: carrier.seen[1].headers["x-carrier-proof"], token: "grant-b", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/llm-proxy/anthropic/v1/messages?beta=true` },
+      { proof: carrier.seen[3].headers["x-carrier-proof"], token: "brg1.grant-c", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/mcp/brain` },
     ]);
-    expect(results).toEqual([{ ok: true, thumbprint: key.thumbprint }, { ok: true, thumbprint: key.thumbprint }]);
+    expect(results).toEqual([
+      { ok: true, thumbprint: key.thumbprint }, { ok: true, thumbprint: key.thumbprint }, { ok: true, thumbprint: key.thumbprint },
+    ]);
   });
 
   it("rewrites broker URLs in session/new params and leaves the rest alone", async () => {
@@ -214,6 +222,7 @@ describe("broker forwarder", () => {
         { type: "http", name: "jira", url: "https://c.example/mcp/proxy/jira", headers: [{ name: "Authorization", value: "Bearer g" }] },
         { type: "http", name: "datasources", url: "https://c.example/api/v1/mcp/datasources", headers: [] },
         { name: "local", command: "x", args: [], env: [] },
+        { type: "http", name: "brain", url: "https://c.example/mcp/brain", headers: [{ name: "Authorization", value: "Bearer b" }] },
       ],
       _meta: {
         systemPrompt: "keep",
@@ -228,6 +237,8 @@ describe("broker forwarder", () => {
     expect(out.mcpServers[0].headers).toEqual(params.mcpServers[0].headers);
     expect(out.mcpServers[1]).toEqual(params.mcpServers[1]);
     expect(out.mcpServers[2]).toEqual(params.mcpServers[2]);
+    expect(out.mcpServers[3].url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/0\/mcp\/brain$/);
+    expect(out.mcpServers[3].headers).toEqual(params.mcpServers[3].headers);
     expect(out._meta.carrier.credentials.ANTHROPIC_BASE_URL).toMatch(/\/0\/llm-proxy\/anthropic$/);
     expect(out._meta.carrier.credentials.ANTHROPIC_API_KEY).toBe("g");
     expect(out._meta.carrier.mcp_servers[0].url).toBe(out.mcpServers[0].url);

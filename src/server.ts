@@ -54,6 +54,12 @@ export class ConnectionRegistry {
     return this.connections.get(id);
   }
 
+  /** No agent is working on a request (no prompt turn in flight on any connection). */
+  get idle(): boolean {
+    for (const c of this.connections.values()) if (!c.isClosed && c.inFlight > 0) return false;
+    return true;
+  }
+
   async shutdownAll(reason: string): Promise<void> {
     await Promise.all([...this.connections.values()].map((c) => c.shutdown(reason)));
   }

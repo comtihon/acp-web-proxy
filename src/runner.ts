@@ -8,7 +8,9 @@
  * `install` writes a new enrollment or credentials.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { normalizeConfig, type ProxyConfig } from "./config.js";
 import { startDial, type DialHandle } from "./dial.js";
@@ -17,6 +19,9 @@ import { DeviceKey, type BrokerSpec } from "./broker.js";
 import type { Credentials, Home } from "./home.js";
 import type { Logger } from "./log.js";
 import { writePid } from "./service.js";
+import { BUILD } from "./buildinfo.js";
+import { connectedFile } from "./supervisor.js";
+import { EXIT_SWITCH, Updater, updateSettings as updateSettingsOf, resultFile, type UpdateResult, type UpdateSettings } from "./update.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -24,6 +29,7 @@ export function loadRunnerConfig(home: Home, runnerId: string, token: string, ca
   const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
   const carrier = (raw.carrier ?? {}) as Record<string, unknown>;
   delete raw.carrier;
+  delete raw.updates;
   const dial = (raw.dial ?? {}) as Record<string, unknown>;
   return normalizeConfig({
     state_dir: home.stateDir,
@@ -94,7 +100,9 @@ async function waitForInstall(home: Home, shouldStop: () => boolean): Promise<vo
 
 export async function runRunner(home: Home, log: Logger): Promise<void> {
   home.ensure();
-  writePid(home);
+  const supervised = process.env.ACP_WEB_PROXY_SUPERVISED === "1";
+  // Under the supervisor, runner.pid is the supervisor's (stopping it stops both).
+  if (!supervised) writePid(home);
   let stopping = false;
   let dial: DialHandle | null = null;
   const stop = async (sig: string) => {
@@ -154,10 +162,51 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       continue;
     }
     let revoked = false;
+    let switching = false;
     const credsAt = mtime(home.credentialsFile);
-    dial = startDial(cfg, log, undefined, {
+    let settings: UpdateSettings;
+    try {
+      settings = readUpdateSettingsStrict(home);
+    } catch (err) {
+      home.setStatus({ state: "error", error: `config: ${(err as Error).message}` });
+      await waitForInstall(home, () => stopping);
+      continue;
+    }
+    let handle: DialHandle | null = null;
+    const updater = new Updater(
+      home,
+      settings,
+      { commit: BUILD.commit, cli: ownCli(), version: BUILD.version },
+      log,
+      {
+        isIdle: () => handle?.registry.idle ?? true,
+        report: (st) => void handle?.notify("_proxy/update_status", { ...st }),
+        switchTo: async () => {
+          switching = true;
+          await handle?.close();
+          process.exit(EXIT_SWITCH);
+        },
+      },
+      supervised,
+    );
+    dial = handle = startDial(cfg, log, undefined, {
+      register: { updates: { mode: settings.mode, source: settings.source, supervised } },
+      onUpdate: (params) => updater.handle(params),
       onState: (state, info) => {
         if (state === "revoked") revoked = true;
+        if (state === "connected") {
+          if (supervised) {
+            try {
+              writeFileSync(connectedFile(home), new Date().toISOString());
+            } catch {
+              /* the supervisor then rolls back; nothing better to do */
+            }
+          }
+          const result = home.readJson<UpdateResult>(resultFile(home));
+          if (result && handle?.notify("_proxy/update_status", { state: result.state, ref: result.ref, sha: result.sha, error: result.error })) {
+            rmSync(resultFile(home), { force: true });
+          }
+        }
         home.setStatus({
           state,
           carrier_url: creds.carrier_url,
@@ -169,12 +218,27 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       },
     });
     // Run until revoked, or until install replaced the credentials.
-    while (!stopping && !revoked && mtime(home.credentialsFile) === credsAt) await sleep(2000);
+    while (!stopping && !switching && !revoked && mtime(home.credentialsFile) === credsAt) await sleep(2000);
+    if (switching) return new Promise<void>(() => undefined);
     await dial.close();
     dial = null;
     if (revoked) {
       home.remove(home.credentialsFile);
       home.setStatus({ state: "revoked", error: "carrier revoked this runner; run `acp-web-proxy install <carrier url>` to connect it again" });
     }
+  }
+}
+
+/** `updates:` of config.yaml; a broken section is an error here (the supervisor falls back to defaults). */
+function readUpdateSettingsStrict(home: Home): UpdateSettings {
+  const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
+  return updateSettingsOf(raw.updates);
+}
+
+function ownCli(): string {
+  try {
+    return realpathSync(join(dirname(fileURLToPath(import.meta.url)), "cli.js"));
+  } catch {
+    return join(dirname(fileURLToPath(import.meta.url)), "cli.js");
   }
 }

@@ -8,6 +8,8 @@
  *     client → proxy  _proxy/open {connection_id?, last_seq?, resume?, url?} → {connection_id}
  *     client → proxy  _proxy/close {connection_id}                    → {}
  *     client → proxy  _proxy/ping                                      → {connections}
+ *     client → proxy  _proxy/update {ref, sha}                        → {accepted, state, reason?}
+ *     proxy → client  _proxy/update_status {state, ref?, sha?, error?}  (notification)
  *
  *   data socket     wss://<url>/connections/<connection_id>   (one per connection)
  *     identical to a listen-mode /acp socket: raw ACP frames both ways.
@@ -26,8 +28,9 @@ import { WebSocket } from "ws";
 import type { ProxyConfig } from "./config.js";
 import { ConnectionRegistry, bindSocket } from "./server.js";
 import type { Logger } from "./log.js";
+import { BUILD } from "./buildinfo.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = BUILD.version;
 
 export const CLOSE_REVOKED = 4403;
 export const CLOSE_UNAUTHORIZED = 4401;
@@ -39,10 +42,16 @@ export type DialState = "connecting" | "connected" | "disconnected" | "revoked";
 export interface DialOptions {
   /** Called on every state change of the control socket. */
   onState?: (state: DialState, info: { name?: string; error?: string }) => void;
+  /** Carrier asks the runner to update itself; without a handler the method is unknown. */
+  onUpdate?: (params: unknown) => unknown;
+  /** Extra fields of `_proxy/register` (update settings of this machine). */
+  register?: Record<string, unknown>;
 }
 
 export interface DialHandle {
   registry: ConnectionRegistry;
+  /** Send a notification on the control socket; dropped while it is down. */
+  notify(method: string, params: Record<string, unknown>): boolean;
   close(): Promise<void>;
 }
 
@@ -66,7 +75,7 @@ export function backoffMs(attempt: number, baseS: number, maxS: number, random =
   return Math.round(ceiling / 2 + random() * (ceiling / 2));
 }
 
-export function registerParams(cfg: ProxyConfig): Record<string, unknown> {
+export function registerParams(cfg: ProxyConfig, extra: Record<string, unknown> = {}): Record<string, unknown> {
   const dial = cfg.dial!;
   return {
     runner_id: dial.runner_id,
@@ -74,11 +83,13 @@ export function registerParams(cfg: ProxyConfig): Record<string, unknown> {
     default_agent: cfg.default_agent,
     labels: dial.labels ?? {},
     version: VERSION,
+    commit: BUILD.commit,
     hostname: hostname(),
     os: process.platform,
     arch: process.arch,
     tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
     ...(cfg.workspace_root ? { workspace: cfg.workspace_root } : {}),
+    ...extra,
   };
 }
 
@@ -146,7 +157,7 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
     });
     ws.on("open", () => {
       log.info("control socket open", { url: dial.url, runner: dial.runner_id });
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id: "register", method: "_proxy/register", params: registerParams(cfg) }));
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id: "register", method: "_proxy/register", params: registerParams(cfg, opts.register) }));
       pinger = setInterval(() => {
         if (!alive) {
           log.warn("control socket missed pongs, dropping it");
@@ -198,6 +209,12 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
         reply({});
       } else if (msg.method === "_proxy/ping") {
         reply({ connections: registry.connections.size });
+      } else if (msg.method === "_proxy/update" && opts.onUpdate) {
+        try {
+          reply(opts.onUpdate(msg.params));
+        } catch (err) {
+          fail((err as Error).message);
+        }
       } else if (msg.id !== undefined && msg.method) {
         ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `unknown method ${msg.method}` } }));
       }
@@ -212,6 +229,11 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
 
   return {
     registry,
+    notify: (method, params) => {
+      if (!control || control.readyState !== WebSocket.OPEN) return false;
+      control.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+      return true;
+    },
     close: async () => {
       stopped = true;
       if (retry) clearTimeout(retry);

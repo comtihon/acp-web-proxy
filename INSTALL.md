@@ -24,5 +24,10 @@ to carrier" and gives you a carrier URL.
    the state. `connected` means done. `expired` or `denied`: run the install
    command again for a new number.
 
+Updates: by default carrier may ask this runner to update itself to a release
+(it waits until the agents are idle and rolls back if the new version fails).
+If the user wants to update by hand instead, add `--updates off` to the install
+command. Mention this choice to the user.
+
 Troubleshooting: `acp-web-proxy logs -n 50`. To remove: `acp-web-proxy uninstall --purge`.
 Details: [docs/runners.md](docs/runners.md).

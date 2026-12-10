@@ -115,10 +115,12 @@ JSON-RPC 2.0, one frame per text message.
 
 | Direction | Method | Params | Result |
 |---|---|---|---|
-| runner → carrier | `_proxy/register` | `{runner_id, agents, default_agent, labels, version, hostname, os, arch, tz, workspace?}` | `{runner_id, name}` |
+| runner → carrier | `_proxy/register` | `{runner_id, agents, default_agent, labels, version, commit, hostname, os, arch, tz, workspace?, updates: {mode, source, supervised}}` | `{runner_id, name}` |
 | carrier → runner | `_proxy/open` | `{connection_id, last_seq, resume}` | `{connection_id}` |
 | carrier → runner | `_proxy/close` | `{connection_id}` | `{}` |
 | carrier → runner | `_proxy/ping` | – | `{connections}` |
+| carrier → runner | `_proxy/update` | `{ref, sha}` | `{accepted, state, reason?}` (see [Updates](#updates)) |
+| runner → carrier | `_proxy/update_status` (notification) | `{state, ref?, sha?, error?}` | – |
 
 - `_proxy/open` makes the runner dial `<connect url>/connections/<connection_id>`,
   a data socket that behaves exactly like a listen-mode `/acp` socket
@@ -130,6 +132,65 @@ JSON-RPC 2.0, one frame per text message.
 - Carrier keeps one control socket per runner; a new one replaces the old
   (closed with 4000). Live sockets are held in memory, so carrier must run as a
   single replica (or route a runner's sockets to one replica).
+
+## Updates
+
+Carrier decides **which** version of acp-web-proxy a runner runs; the machine
+decides **whether** and **from where** it updates. Carrier can only name a
+release (tag + commit) over the runner's authenticated control socket; it
+cannot change any of the settings below.
+
+```yaml
+# config.yaml (written by `install`, kept across reinstalls)
+updates:
+  mode: carrier          # carrier (default): accept carrier's requests; off: never update
+  source: github:comtihon/acp-web-proxy   # npm package spec installed from; no '#ref'
+  window: "01:00-05:00"  # optional, local time; may wrap midnight
+  idle_wait_s: 21600     # give up when no window/idle moment comes within this
+  verify_timeout_s: 120  # a new version must connect to carrier within this
+  install_timeout_s: 900
+```
+
+`acp-web-proxy install --updates off` (or `carrier`) sets `mode`; edit the file
+and restart the runner (`acp-web-proxy install <url>` again) to change the rest.
+
+### What happens
+
+The service runs `acp-web-proxy supervise`, which starts `acp-web-proxy run`
+and stays up across updates. When carrier sends `_proxy/update {ref, sha}`:
+
+1. The runner checks the request: `updates.mode` must be `carrier`, `ref` a
+   release tag (`vX.Y.Z`), `sha` a full 40-character commit. Branches and short
+   shas are refused. Nothing is installed from anywhere but `updates.source`.
+2. It waits until no agent is working on a turn (and the window is open), at
+   most `idle_wait_s`.
+3. It runs `npm install --global --prefix <home>/versions/<sha> <source>#<sha>`
+   — next to, not over, the running version — and checks that the new build's
+   `dist/build-info.json` names exactly that commit and that `--version` runs.
+4. It records the build as the *trial* in `<home>/versions.json` and exits
+   with code 75. The supervisor starts the trial and keeps it when it
+   registers with carrier within `verify_timeout_s`; otherwise it stops it and
+   starts the previous version again (rollback). A version that keeps crashing
+   right after start is replaced by the one before it the same way.
+5. Progress goes to carrier as `_proxy/update_status`: `waiting`,
+   `installing`, `restarting`, then `done` or `failed` (with `error`), the last
+   one sent by whichever version comes up.
+
+The runner keeps its identity: credentials, device key and config stay in the
+home directory, which updates never touch. `<home>/versions/` holds the current
+and the previous build; older ones are removed. Running `install` again resets
+to the globally installed version.
+
+`acp-web-proxy status` shows the running version and commit and the update
+mode. A runner started with `run` directly (not by the supervisor, e.g. a
+service installed by 0.4.x) refuses updates: run `install` once more.
+
+### Releases
+
+A release is a git tag `vX.Y.Z` on a commit of `main` whose `package.json` has
+version `X.Y.Z`; pushing the tag runs the tests and creates a GitHub release
+that names the commit. Tags are never moved: a runner installs the commit, not
+the tag, and checks it got that commit.
 
 ## Local policy
 

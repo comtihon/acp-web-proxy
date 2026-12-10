@@ -173,6 +173,15 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       continue;
     }
     let handle: DialHandle | null = null;
+    let connected = false;
+    // The supervisor leaves the outcome of an update for whichever version runs
+    // next; it may write it just after this one registered.
+    const reportResult = () => {
+      const result = connected ? home.readJson<UpdateResult>(resultFile(home)) : null;
+      if (result && handle?.notify("_proxy/update_status", { state: result.state, ref: result.ref, sha: result.sha, error: result.error })) {
+        rmSync(resultFile(home), { force: true });
+      }
+    };
     const updater = new Updater(
       home,
       settings,
@@ -194,6 +203,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       onUpdate: (params) => updater.handle(params),
       onState: (state, info) => {
         if (state === "revoked") revoked = true;
+        connected = state === "connected";
         if (state === "connected") {
           if (supervised) {
             try {
@@ -202,10 +212,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
               /* the supervisor then rolls back; nothing better to do */
             }
           }
-          const result = home.readJson<UpdateResult>(resultFile(home));
-          if (result && handle?.notify("_proxy/update_status", { state: result.state, ref: result.ref, sha: result.sha, error: result.error })) {
-            rmSync(resultFile(home), { force: true });
-          }
+          reportResult();
         }
         home.setStatus({
           state,
@@ -218,7 +225,10 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       },
     });
     // Run until revoked, or until install replaced the credentials.
-    while (!stopping && !switching && !revoked && mtime(home.credentialsFile) === credsAt) await sleep(2000);
+    while (!stopping && !switching && !revoked && mtime(home.credentialsFile) === credsAt) {
+      await sleep(2000);
+      reportResult();
+    }
     if (switching) return new Promise<void>(() => undefined);
     await dial.close();
     dial = null;

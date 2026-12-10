@@ -12,14 +12,15 @@ import { readFileSync, statSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { normalizeConfig, type ProxyConfig } from "./config.js";
 import { startDial, type DialHandle } from "./dial.js";
-import { connectUrl, pollEnrollment } from "./enroll.js";
-import type { Home } from "./home.js";
+import { connectUrl, pollEnrollment, registerDeviceKey } from "./enroll.js";
+import { DeviceKey, type BrokerSpec } from "./broker.js";
+import type { Credentials, Home } from "./home.js";
 import type { Logger } from "./log.js";
 import { writePid } from "./service.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function loadRunnerConfig(home: Home, runnerId: string, token: string, carrierUrl: string): ProxyConfig {
+export function loadRunnerConfig(home: Home, runnerId: string, token: string, carrierUrl: string, broker: BrokerSpec | null = null): ProxyConfig {
   const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
   const carrier = (raw.carrier ?? {}) as Record<string, unknown>;
   delete raw.carrier;
@@ -28,8 +29,50 @@ export function loadRunnerConfig(home: Home, runnerId: string, token: string, ca
     state_dir: home.stateDir,
     ...raw,
     listen: null,
+    broker,
     dial: { ...dial, url: connectUrl(String(carrier.url ?? carrierUrl)), token, runner_id: runnerId },
   });
+}
+
+/** The device key file: `broker.device_key_file` in config.yaml, else the home default. */
+export function deviceKeyFile(home: Home): string {
+  try {
+    const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
+    const file = (raw.broker as Record<string, unknown> | undefined)?.device_key_file;
+    if (typeof file === "string" && file.trim()) return file.trim();
+  } catch {
+    /* no config yet */
+  }
+  return home.deviceKeyFile;
+}
+
+/**
+ * Make sure carrier holds this machine's device key, then return the broker
+ * spec that signs every broker request with it — or null (no proofs) while
+ * the key is not registered, since a proof carrier cannot match is refused.
+ */
+export async function ensureDeviceKey(home: Home, creds: Credentials, log: Logger): Promise<BrokerSpec | null> {
+  const file = deviceKeyFile(home);
+  let key: DeviceKey;
+  try {
+    key = DeviceKey.loadOrCreate(file);
+  } catch (err) {
+    log.error("device key unreadable; broker requests go without proof", { file, err: (err as Error).message });
+    return null;
+  }
+  if (creds.device_key_thumbprint !== key.thumbprint) {
+    const r = await registerDeviceKey(creds.carrier_url, creds.token, key);
+    if (r.status !== "registered") {
+      const fields = { status: r.status, ...("error" in r ? { error: r.error } : {}) };
+      if (r.status === "unsupported") log.info("carrier does not take device keys; broker requests go without proof", fields);
+      else log.warn("device key not registered; broker requests go without proof", fields);
+      return null;
+    }
+    creds.device_key_thumbprint = r.thumbprint;
+    home.writeJson(home.credentialsFile, creds, true);
+    log.info("device key registered", { thumbprint: r.thumbprint });
+  }
+  return { device_key_file: file };
 }
 
 function mtime(file: string): number {
@@ -101,9 +144,10 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       continue;
     }
 
+    const broker = await ensureDeviceKey(home, creds, log);
     let cfg: ProxyConfig;
     try {
-      cfg = loadRunnerConfig(home, creds.runner_id, creds.token, creds.carrier_url);
+      cfg = loadRunnerConfig(home, creds.runner_id, creds.token, creds.carrier_url, broker);
     } catch (err) {
       home.setStatus({ state: "error", error: `config: ${(err as Error).message}` });
       await waitForInstall(home, () => stopping);

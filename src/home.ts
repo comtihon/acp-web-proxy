@@ -25,6 +25,8 @@ export interface Credentials {
   runner_id: string;
   runner_name?: string;
   token: string;
+  /** Thumbprint of the device key carrier holds for this runner (set once registered). */
+  device_key_thumbprint?: string;
 }
 
 export interface Enrollment {
@@ -83,6 +85,10 @@ export class Home {
   }
   get logFile(): string {
     return join(this.logDir, "proxy.log");
+  }
+  /** The machine's P-256 device key (private JWK, 0600). ACP_WEB_PROXY_DEVICE_KEY overrides. */
+  get deviceKeyFile(): string {
+    return process.env.ACP_WEB_PROXY_DEVICE_KEY || join(this.dir, "device-key.json");
   }
   get stateDir(): string {
     return join(this.dir, "state");

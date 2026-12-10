@@ -41,6 +41,7 @@ import {
   type WorkspaceSync,
 } from "./workspace.js";
 import type { Logger } from "./log.js";
+import { brokerForwarder } from "./broker.js";
 
 export class ReplayGapError extends Error {}
 
@@ -206,7 +207,22 @@ export class Connection {
       return;
     }
     if (msg.method && msg.id !== undefined && msg.id !== null) this.pending.set(idKey(msg.id), msg.method);
-    this.agent!.send(this.applyPolicy(msg) ?? text);
+    const policed = this.applyPolicy(msg);
+    this.agent!.send((await this.applyBroker(policed ? (JSON.parse(policed) as JsonRpc) : msg)) ?? policed ?? text);
+  }
+
+  /** session/new|load with carrier broker URLs routed through the identity forwarder. */
+  private async applyBroker(msg: JsonRpc): Promise<string | null> {
+    if (msg.method !== "session/new" && msg.method !== "session/load") return null;
+    try {
+      const pending = brokerForwarder(this.cfg.broker, this.log);
+      if (!pending) return null;
+      const params = (await pending).rewriteSessionParams(msg.params);
+      return params ? JSON.stringify({ ...msg, params }) : null;
+    } catch (err) {
+      this.log.error("broker forwarder unavailable; broker URLs passed through", { connection: this.id, err: String(err) });
+      return null;
+    }
   }
 
   /** Create a session's working directory when it lies in the runner workspace. */

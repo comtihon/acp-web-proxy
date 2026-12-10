@@ -13,7 +13,8 @@ import { detectAgents, KNOWN_AGENTS } from "./agents.js";
 import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, normalizeUrl, selfRevoke } from "./enroll.js";
 import { Home, type Status } from "./home.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
-import { runRunner } from "./runner.js";
+import { deviceKeyFile, runRunner } from "./runner.js";
+import { DeviceKey } from "./broker.js";
 import { resolveSpawn } from "./spawnCommand.js";
 
 const USAGE = `acp-web-proxy ${VERSION} — serve a local ACP agent over WebSocket
@@ -37,6 +38,7 @@ install options:
   --no-service      only enroll and write the config; start it yourself with \`acp-web-proxy run\`
   --no-global       do not install acp-web-proxy globally when run through npx
   --home <dir>      home directory (or ACP_WEB_PROXY_HOME)
+  --device-key <f>  device key file (default: <home>/device-key.json, or ACP_WEB_PROXY_DEVICE_KEY)
 
 serve options:
   --config <file>   YAML/JSON config (or ACP_PROXY_CONFIG)
@@ -147,9 +149,11 @@ function stableCliPath(args: Args): string {
   return cli;
 }
 
-function writeRunnerConfig(home: Home, carrierUrl: string, agents: Record<string, { command: string[] }>): void {
+function writeRunnerConfig(home: Home, carrierUrl: string, agents: Record<string, { command: string[] }>, deviceKey?: string): void {
   const names = Object.keys(agents);
   const cfg = {
+    // Signs carrier broker requests; created (0600) on first use.
+    ...(deviceKey ? { broker: { device_key_file: deviceKey } } : {}),
     carrier: { url: carrierUrl },
     default_agent: names[0],
     // A turn can outlive a short network drop or a carrier restart.
@@ -205,13 +209,16 @@ async function install(args: Args): Promise<void> {
   say(`  agents:      ${Object.entries(agents).map(([n, a]) => `${n} (${a.command.join(" ")})`).join(", ")}`);
 
   const cli = stableCliPath(args);
-  writeRunnerConfig(home, carrier.api, agents);
+  // Kept across reinstalls unless --device-key names another file.
+  const keyFile = typeof args["device-key"] === "string" ? String(args["device-key"]) : deviceKeyFile(home);
+  writeRunnerConfig(home, carrier.api, agents, keyFile !== join(home.dir, "device-key.json") ? keyFile : undefined);
 
   const creds = home.credentials();
   const reuse = creds && creds.carrier_url === carrier.api && !args.reenroll;
   if (!reuse) {
     home.remove(home.credentialsFile);
-    const e = await createEnrollment(carrier, enrollmentRequest(Object.keys(agents), Object.keys(agents)[0]));
+    const key = DeviceKey.loadOrCreate(keyFile);
+    const e = await createEnrollment(carrier, enrollmentRequest(Object.keys(agents), Object.keys(agents)[0], key));
     home.writeJson(home.enrollmentFile, e, true);
     home.setStatus({ state: "waiting_for_approval", carrier_url: carrier.api, code: e.code, expires_at: e.expires_at, approve_url: e.approve_url, agents: Object.keys(agents) });
   }

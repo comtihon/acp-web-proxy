@@ -136,6 +136,10 @@ describe("broker forwarder", () => {
     expect(isBrokerUrl("https://c.example/mcp/brain/")).toBe(true);
     expect(isBrokerUrl("https://c.example/mcp/brainstorm")).toBe(false);
     expect(isBrokerUrl("https://c.example/api/v1/mcp/datasources")).toBe(false);
+    expect(isBrokerUrl("https://c.example/mcp/datasources")).toBe(true);
+    expect(isBrokerUrl("https://c.example/mcp/datasources/")).toBe(true);
+    expect(isBrokerUrl("https://c.example/mcp/datasourcesx")).toBe(false);
+    expect(isBrokerUrl("https://c.example/evil/mcp/datasources/")).toBe(false);
     expect(isBrokerUrl("file:///mcp/proxy/x")).toBe(false);
     expect(isBrokerUrl(42)).toBe(false);
   });
@@ -200,15 +204,19 @@ describe("broker forwarder", () => {
     await fetch(fwd.localUrl(`${carrier.origin}/llm-proxy/anthropic`)! + "/v1/messages?beta=true", { method: "POST", headers: { "x-api-key": "grant-b" }, body: "{}" });
     await fetch(fwd.localUrl(`${carrier.origin}/mcp/proxy/jira`)!); // no grant: no proof
     await fetch(fwd.localUrl(`${carrier.origin}/mcp/brain`)!, { method: "POST", headers: { authorization: "Bearer brg1.grant-c" }, body: "{}" });
+    await fetch(fwd.localUrl(`${carrier.origin}/mcp/datasources/`)!, { method: "POST", headers: { authorization: "Bearer dsg1.grant-d" }, body: "{}" });
     expect(carrier.seen[2].headers["x-carrier-proof"]).toBeUndefined();
     expect(carrier.seen[3].url).toBe("/mcp/brain");
     const results = carrierVerify([
       { proof: carrier.seen[0].headers["x-carrier-proof"], token: "grant-a", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/mcp/proxy/jira` },
       { proof: carrier.seen[1].headers["x-carrier-proof"], token: "grant-b", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/llm-proxy/anthropic/v1/messages?beta=true` },
       { proof: carrier.seen[3].headers["x-carrier-proof"], token: "brg1.grant-c", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/mcp/brain` },
+      { proof: carrier.seen[4].headers["x-carrier-proof"], token: "dsg1.grant-d", thumbprints: [key.thumbprint], method: "POST", url: `${carrier.origin}/mcp/datasources/` },
     ]);
+    expect(carrier.seen[4].url).toBe("/mcp/datasources/");
     expect(results).toEqual([
       { ok: true, thumbprint: key.thumbprint }, { ok: true, thumbprint: key.thumbprint }, { ok: true, thumbprint: key.thumbprint },
+      { ok: true, thumbprint: key.thumbprint },
     ]);
   });
 

@@ -3,7 +3,8 @@
  *
  * Carrier hands an agent a grant (a bearer token) plus URLs of its broker —
  * `<base>/mcp/proxy/<server>` for MCP servers and `<base>/llm-proxy/<provider>`
- * as the LLM SDK's base URL. With agent identity on, carrier also wants proof
+ * as the LLM SDK's base URL. Its shared memory bridge, `<base>/mcp/brain`, takes
+ * a grant too and checks the caller the same way. With agent identity on, carrier also wants proof
  * that the request comes from the agent the grant was issued to:
  *
  *   pod     `X-Carrier-Agent-Token: <projected ServiceAccount token>` — the
@@ -32,6 +33,8 @@ export const PROOF_HEADER = "x-carrier-proof";
 export const PROOF_TYP = "carrier-proof+jwt";
 /** Path segments of carrier's broker endpoints. */
 export const BROKER_PATH_MARKERS = ["/mcp/proxy/", "/llm-proxy/"];
+/** Carrier's shared memory bridge: `<base>/mcp/brain`, with or without a sub-path. */
+export const BRAIN_PATH = /\/mcp\/brain(?:\/|$)/;
 
 export function b64u(data: Buffer | string): string {
   return Buffer.from(data).toString("base64url");
@@ -186,7 +189,7 @@ export function isBrokerUrl(value: unknown): value is string {
   if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
   try {
     const path = new URL(value).pathname;
-    return BROKER_PATH_MARKERS.some((m) => path.includes(m));
+    return BROKER_PATH_MARKERS.some((m) => path.includes(m)) || BRAIN_PATH.test(path);
   } catch {
     return false;
   }

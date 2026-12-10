@@ -7,6 +7,7 @@
 import { arch, hostname } from "node:os";
 import type { Enrollment } from "./home.js";
 import { VERSION } from "./dial.js";
+import type { DeviceKey, PublicJwk } from "./broker.js";
 
 export const RUNNERS_PATH = "/api/v1/acp/runners";
 
@@ -89,9 +90,11 @@ export interface EnrollmentRequest {
   version: string;
   agents: string[];
   default_agent: string;
+  /** Public half of the machine's device key; broker grants for its runs are bound to it. */
+  device_key?: PublicJwk;
 }
 
-export function enrollmentRequest(agents: string[], defaultAgent: string): EnrollmentRequest {
+export function enrollmentRequest(agents: string[], defaultAgent: string, deviceKey?: DeviceKey): EnrollmentRequest {
   return {
     hostname: hostname(),
     os: process.platform,
@@ -100,6 +103,7 @@ export function enrollmentRequest(agents: string[], defaultAgent: string): Enrol
     version: VERSION,
     agents,
     default_agent: defaultAgent,
+    ...(deviceKey ? { device_key: deviceKey.publicJwk } : {}),
   };
 }
 
@@ -135,6 +139,47 @@ export async function createEnrollment(
     interval_s: typeof b.interval_s === "number" ? b.interval_s : 5,
     approve_url: (b.approve_url as string | null | undefined) ?? (carrier.ui ? `${carrier.ui}/#approve-runner` : null),
   };
+}
+
+export type DeviceKeyResult =
+  | { status: "registered"; thumbprint: string }
+  /** Carrier predates device keys: run without request proofs. */
+  | { status: "unsupported" }
+  /** Carrier holds another key for this runner (rotating needs a proof from it). */
+  | { status: "conflict"; error: string }
+  | { status: "error"; error: string };
+
+/**
+ * Register this machine's device key for a runner enrolled without one
+ * (`PUT …/self/device-key`). The request carries a proof signed with the key
+ * itself (`ath` = hash of the runner credential), so re-registering the same
+ * key is accepted too.
+ */
+export async function registerDeviceKey(api: string, token: string, key: DeviceKey, f: Fetch = fetch): Promise<DeviceKeyResult> {
+  const url = `${api}${RUNNERS_PATH}/self/device-key`;
+  let res: Response;
+  try {
+    res = await f(url, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-carrier-proof": key.proof({ method: "PUT", url, token }),
+      },
+      body: JSON.stringify({ device_key: key.publicJwk }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    return { status: "error", error: String(err) };
+  }
+  if (res.status === 404 || res.status === 405) return { status: "unsupported" };
+  if (res.status === 403) return { status: "conflict", error: await errorText(res) };
+  if (!res.ok) return { status: "error", error: await errorText(res) };
+  const b = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const thumbprint = typeof b.device_key_thumbprint === "string" && b.device_key_thumbprint ? b.device_key_thumbprint : key.thumbprint;
+  if (thumbprint !== key.thumbprint) return { status: "conflict", error: "carrier registered a different key" };
+  return { status: "registered", thumbprint };
 }
 
 export type PollResult =

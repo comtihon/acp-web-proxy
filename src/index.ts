@@ -5,3 +5,4 @@ export { startDial, VERSION, type DialState, type DialOptions } from "./dial.js"
 export { discoverCarrier, createEnrollment, pollEnrollment } from "./enroll.js";
 export { Home } from "./home.js";
 export { createLogger, silentLogger, type Logger } from "./log.js";
+export { DeviceKey, BrokerForwarder, brokerForwarder, jwkThumbprint, type BrokerSpec } from "./broker.js";

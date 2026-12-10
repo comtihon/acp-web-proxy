@@ -204,6 +204,30 @@ Both default to `true`; `install` turns them off, so a remote client cannot
 choose commands or environment variables on your machine. String values may
 also be `file:PATH` (the file's trimmed contents).
 
+### Agent identity (carrier credential broker)
+
+Carrier can give an agent a run-scoped grant and URLs of its broker
+(`<carrier>/mcp/proxy/<server>`, `<carrier>/llm-proxy/<provider>`) instead of
+credentials, and require proof of which agent sends each request. With
+`broker` set, the proxy rewrites those URLs in `session/new` / `session/load`
+(ACP `mcpServers[].url`, and `_meta.carrier.credentials` /
+`_meta.carrier.mcp_servers[].url`) to a forwarder on 127.0.0.1 that adds the
+proof and streams the request on. The agent needs no changes.
+
+```yaml
+broker:
+  # In a Kubernetes pod: a projected ServiceAccount token (audience = carrier's
+  # AGENT_IDENTITY_AUDIENCE), read again for every request (the kubelet rotates
+  # it) and sent as X-Carrier-Agent-Token.
+  agent_token_file: env:ACP_PROXY_AGENT_TOKEN_FILE
+  # On a runner: a P-256 device key (private JWK, created 0600 when missing);
+  # each request carries an X-Carrier-Proof JWS {htm, htu, iat, jti, ath}.
+  # device_key_file: /path/to/device-key.json
+```
+
+Unset or empty (an `env:` reference to an unset variable): URLs are passed
+through untouched. Runners set this up themselves (see docs/runners.md).
+
 ## Relation to ACP's remote transport
 
 ACP's draft *Streamable HTTP & WebSocket transport* RFD defines `/acp`,

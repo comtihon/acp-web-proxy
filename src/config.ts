@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
+import type { BrokerSpec } from "./broker.js";
 
 export interface HookSpec {
   /** argv; the first element is the executable. */
@@ -91,6 +92,13 @@ export interface ProxyConfig {
    * `cwd` inside it is created on session/new and session/load.
    */
   workspace_root?: string;
+  /**
+   * Agent identity for carrier's credential broker (see ./broker.ts): broker
+   * URLs in session/new go through a loopback forwarder that adds the pod's
+   * ServiceAccount token or a request proof signed with the device key.
+   * Null/empty: URLs are passed through untouched.
+   */
+  broker: BrokerSpec | null;
 }
 
 export const DEFAULTS: Omit<ProxyConfig, "agents" | "default_agent"> = {
@@ -102,6 +110,7 @@ export const DEFAULTS: Omit<ProxyConfig, "agents" | "default_agent"> = {
   max_message_bytes: 32 * 1024 * 1024,
   state_dir: join(tmpdir(), "acp-web-proxy"),
   dial: null,
+  broker: null,
   policy: { allow_launch_env: true, allow_stdio_mcp: true },
 };
 
@@ -197,6 +206,7 @@ export function normalizeConfig(raw: Record<string, unknown>, env: NodeJS.Proces
     max_message_bytes: num(r.max_message_bytes, DEFAULTS.max_message_bytes),
     state_dir: (r.state_dir as string) ?? DEFAULTS.state_dir,
     dial,
+    broker: brokerSpec(r.broker),
     workspace_root: typeof r.workspace_root === "string" && r.workspace_root ? r.workspace_root : undefined,
     policy: {
       allow_launch_env: bool((r.policy as Record<string, unknown> | undefined)?.allow_launch_env, true),
@@ -207,6 +217,15 @@ export function normalizeConfig(raw: Record<string, unknown>, env: NodeJS.Proces
     throw new Error("config: listen mode needs `tokens` (or allow_unauthenticated: true for local development)");
   }
   return cfg;
+}
+
+function brokerSpec(v: unknown): BrokerSpec | null {
+  if (!v || typeof v !== "object") return null;
+  const b = v as Record<string, unknown>;
+  const str = (x: unknown) => (typeof x === "string" && x.trim() ? x.trim() : undefined);
+  const spec: BrokerSpec = { agent_token_file: str(b.agent_token_file), device_key_file: str(b.device_key_file) };
+  if (spec.agent_token_file && spec.device_key_file) throw new Error("config: broker takes agent_token_file or device_key_file, not both");
+  return spec.agent_token_file || spec.device_key_file ? spec : null;
 }
 
 function bool(v: unknown, d: boolean): boolean {

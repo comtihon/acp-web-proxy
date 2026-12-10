@@ -83,6 +83,32 @@ Deleting the runner in carrier revokes it: sockets are refused with HTTP 403
 (or closed with **4403**), and the proxy stops reconnecting and reports
 `revoked`.
 
+## Device key and request proofs
+
+`install` creates a P-256 **device key** (`device-key.json` in the home
+directory, 0600; `--device-key <file>` or `ACP_WEB_PROXY_DEVICE_KEY` picks
+another path) and sends its public JWK as `device_key` with the enrollment.
+`run` makes sure carrier holds it before connecting: if `credentials.json` has
+no matching `device_key_thumbprint` (a runner enrolled before device keys, or a
+new key file), it calls
+
+```
+PUT /api/v1/acp/runners/self/device-key   Authorization: Bearer <token>
+  X-Carrier-Proof: <proof signed with the key, ath = hash of the token>
+  {"device_key": {kty, crv, x, y}}         ◄── {runner_id, device_key_thumbprint}
+```
+
+and records the thumbprint. From then on every request an agent makes to
+carrier's credential broker (`/mcp/proxy/…`, `/llm-proxy/…`) goes through a
+loopback forwarder that adds `X-Carrier-Proof`: an ES256 JWS with header
+`{typ: "carrier-proof+jwt", alg: "ES256", jwk}` and claims `htm` (method),
+`htu` (URL without query), `iat`, `jti` (unique), `ath` (base64url SHA-256 of
+the grant the request carries). While the key is not registered (an older
+carrier: 404; carrier holds another key: 403) requests go without proof, which
+carrier accepts until it enforces agent identity. Replacing a key that carrier
+already holds needs a proof from the old one: delete the runner and install
+again (`--reenroll`).
+
 ## Control socket
 
 JSON-RPC 2.0, one frame per text message.

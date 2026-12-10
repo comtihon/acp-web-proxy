@@ -297,4 +297,21 @@ describe("acp-web-proxy run", () => {
     expect(JSON.parse(readFileSync(home.credentialsFile, "utf8")).token).toBe("r1.secret");
     expect(existsSync(home.enrollmentFile)).toBe(false);
   }, 30000);
+
+  it("under the supervisor: one pid file, a connected marker, and update settings sent to carrier", async () => {
+    if (!existsSync(CLI)) throw new Error("run `npm run build` first");
+    const carrier = await fakeCarrierHttp();
+    carrier.state.approved = true;
+    const dir = mkdtempSync(join(tmpdir(), "acpwp-home-"));
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    const home = new Home(dir);
+    writeFileSync(home.configFile, `carrier: {url: "${carrier.url()}"}\nupdates: {mode: carrier, window: "00:00-23:59"}\nagents:\n  fake: {command: ["${process.execPath.replace(/\\/g, "/")}", "${FAKE.replace(/\\/g, "/")}"]}\n`);
+    home.writeJson(home.enrollmentFile, { carrier_url: carrier.url(), enrollment_id: "e1", poll_token: "pt", code: "123456", expires_at: new Date(Date.now() + 600_000).toISOString(), interval_s: 1 }, true);
+    const child: ChildProcess = spawn(process.execPath, [CLI, "supervise", "--home", dir], { stdio: "ignore" });
+    closers.push(() => { child.kill("SIGTERM"); });
+    await until(() => home.status()?.state === "connected", 15000);
+    expect(carrier.state.registered).toMatchObject({ updates: { mode: "carrier", supervised: true } });
+    expect(existsSync(join(dir, "connected.marker"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, "runner.pid"), "utf8")).pid).toBe(child.pid);
+  }, 30000);
 });

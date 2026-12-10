@@ -41,6 +41,14 @@ Asking an agent works too — e.g. tell Claude Code *"install acp-web-proxy and
 connect it to https://carrier.example.com"*; it follows [INSTALL.md](INSTALL.md).
 How enrollment, revocation and reconnects work: [docs/runners.md](docs/runners.md).
 
+**Updates.** Carrier can ask a connected runner to move to a release
+(`vX.Y.Z`, pinned to its commit); the runner installs it next to the running
+version, waits until no agent is busy, switches over and rolls back on its own
+if the new version does not connect. The machine stays in charge: `updates:` in
+its `config.yaml` (or `install --updates off`) turns this off or restricts the
+source and the time window, and carrier cannot change it. See
+[docs/runners.md#updates](docs/runners.md#updates).
+
 ## Quick start
 
 ```bash
@@ -183,7 +191,7 @@ dial:
 
 The proxy keeps a **control** socket to `url` and announces itself with the
 request `_proxy/register {runner_id, agents, default_agent, labels, version,
-hostname, os, arch, tz}`. The client asks for a connection with
+commit, hostname, os, arch, tz}`. The client asks for a connection with
 `_proxy/open {connection_id?, last_seq?, resume?, url?}`; the proxy then dials
 a **data** socket to `<url>/connections/<connection_id>` which behaves exactly
 like a listen-mode `/acp` socket (`url`, if given, must be on the same origin;
@@ -240,5 +248,10 @@ fills that gap until the RFD's `Last-Event-ID` resumption lands.
 ```bash
 npm install
 npm test          # vitest; uses a fake ACP agent (test/fixtures/fake-agent.mjs)
-npm run build
+npm run build     # also writes dist/build-info.json (version + git commit)
+npm run typecheck
 ```
+
+Releases: bump `version` in package.json, merge, then tag the merge commit
+`vX.Y.Z` and push the tag; the Release workflow tests it and publishes a GitHub
+release.

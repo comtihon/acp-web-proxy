@@ -1,6 +1,6 @@
 {
   "name": "acp-web-proxy",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Serve a local ACP (Agent Client Protocol) agent over WebSocket: relay, reconnect with replay, launch hooks, dial-out runners.",
   "license": "MIT",
   "type": "module",
@@ -11,6 +11,7 @@
   "types": "dist/index.d.ts",
   "files": [
     "dist",
+    "scripts",
     "README.md",
     "INSTALL.md",
     "docs"
@@ -19,7 +20,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/stamp.mjs",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/cli.js",

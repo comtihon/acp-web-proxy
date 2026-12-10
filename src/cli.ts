@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { loadConfig, normalizeConfig, type ProxyConfig } from "./config.js";
 import { createLogger } from "./log.js";
 import { ConnectionRegistry, startServer } from "./server.js";
@@ -14,6 +14,9 @@ import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, norma
 import { Home, type Status } from "./home.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
 import { deviceKeyFile, runRunner } from "./runner.js";
+import { supervise } from "./supervisor.js";
+import { BUILD } from "./buildinfo.js";
+import { pruneVersions, readVersions, updateSettings, writeVersions } from "./update.js";
 import { DeviceKey } from "./broker.js";
 import { resolveSpawn } from "./spawnCommand.js";
 
@@ -24,6 +27,7 @@ Connect this machine to carrier (installs a background service):
   acp-web-proxy status [--json]
   acp-web-proxy logs [-n 100]
   acp-web-proxy uninstall [--purge]
+  acp-web-proxy version
 
 Serve agents directly:
   acp-web-proxy --config <file.yaml>
@@ -39,6 +43,8 @@ install options:
   --no-global       do not install acp-web-proxy globally when run through npx
   --home <dir>      home directory (or ACP_WEB_PROXY_HOME)
   --device-key <f>  device key file (default: <home>/device-key.json, or ACP_WEB_PROXY_DEVICE_KEY)
+  --updates <mode>  carrier (default): carrier may ask this runner to update itself; off: never.
+                    Kept across reinstalls; see "updates:" in config.yaml.
 
 serve options:
   --config <file>   YAML/JSON config (or ACP_PROXY_CONFIG)
@@ -149,7 +155,30 @@ function stableCliPath(args: Args): string {
   return cli;
 }
 
-function writeRunnerConfig(home: Home, carrierUrl: string, agents: Record<string, { command: string[] }>, deviceKey?: string): void {
+/** `updates:` of the existing config.yaml: a machine's own choice, kept across reinstalls. */
+function existingUpdates(home: Home): Record<string, unknown> | undefined {
+  try {
+    const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
+    return raw.updates && typeof raw.updates === "object" ? (raw.updates as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function runnerUpdates(previous: Record<string, unknown> | undefined, flag: unknown): Record<string, unknown> {
+  const updates: Record<string, unknown> = { mode: "carrier", source: "github:comtihon/acp-web-proxy", ...(previous ?? {}) };
+  if (typeof flag === "string") updates.mode = flag;
+  updateSettings(updates); // throws on a bad value before anything is written
+  return updates;
+}
+
+function writeRunnerConfig(
+  home: Home,
+  carrierUrl: string,
+  agents: Record<string, { command: string[] }>,
+  deviceKey?: string,
+  updates?: Record<string, unknown>,
+): void {
   const names = Object.keys(agents);
   const cfg = {
     // Signs carrier broker requests; created (0600) on first use.
@@ -161,6 +190,9 @@ function writeRunnerConfig(home: Home, carrierUrl: string, agents: Record<string
     policy: { allow_launch_env: false, allow_stdio_mcp: false },
     // Each carrier run gets a directory here (unless its agent names another cwd).
     workspace_root: join(homedir(), "carrier-workspaces"),
+    // Whether carrier may ask this machine to update acp-web-proxy, and from where.
+    // Carrier cannot change this section.
+    ...(updates ? { updates } : {}),
     agents,
   };
   home.ensure();
@@ -208,10 +240,14 @@ async function install(args: Args): Promise<void> {
   }
   say(`  agents:      ${Object.entries(agents).map(([n, a]) => `${n} (${a.command.join(" ")})`).join(", ")}`);
 
+  const updates = runnerUpdates(existingUpdates(home), args.updates);
   const cli = stableCliPath(args);
   // Kept across reinstalls unless --device-key names another file.
   const keyFile = typeof args["device-key"] === "string" ? String(args["device-key"]) : deviceKeyFile(home);
-  writeRunnerConfig(home, carrier.api, agents, keyFile !== join(home.dir, "device-key.json") ? keyFile : undefined);
+  writeRunnerConfig(home, carrier.api, agents, keyFile !== join(home.dir, "device-key.json") ? keyFile : undefined, updates);
+  // A reinstall picks the version to run: forget versions installed by self-update.
+  writeVersions(home, {});
+  pruneVersions(home, {});
 
   const creds = home.credentials();
   const reuse = creds && creds.carrier_url === carrier.api && !args.reenroll;
@@ -224,10 +260,10 @@ async function install(args: Args): Promise<void> {
   }
 
   if (args["no-service"]) {
-    say(`\nConfig written to ${home.configFile}. Start the runner with:\n  node ${cli} run --home "${home.dir}"`);
+    say(`\nConfig written to ${home.configFile}. Start the runner with:\n  node ${cli} supervise --home "${home.dir}"`);
   } else {
     const svc = installService(
-      { argv: [process.execPath, cli, "run", "--home", home.dir], env: { PATH: process.env.PATH ?? "", ACP_WEB_PROXY_HOME: home.dir }, home },
+      { argv: [process.execPath, cli, "supervise", "--home", home.dir], env: { PATH: process.env.PATH ?? "", ACP_WEB_PROXY_HOME: home.dir }, home },
       { background: !!args.background },
     );
     say(`  service:     ${svc.kind}${svc.note ? ` — ${svc.note}` : ""}`);
@@ -267,7 +303,7 @@ function status(args: Args): void {
   const st = home.status();
   const svc = serviceStatus(home);
   if (args.json) {
-    say(JSON.stringify({ ...st, home: home.dir, service: svc, log: home.logFile }, null, 2));
+    say(JSON.stringify({ ...st, home: home.dir, service: svc, log: home.logFile, build: BUILD, versions: readVersions(home) }, null, 2));
     return;
   }
   say(`acp-web-proxy runner (${home.dir})`);
@@ -276,6 +312,15 @@ function status(args: Args): void {
   if (st?.carrier_url) say(`  carrier:  ${st.carrier_url}`);
   if (st?.agents?.length) say(`  agents:   ${st.agents.join(", ")}`);
   if (st?.error) say(`  note:     ${st.error}`);
+  const v = readVersions(home);
+  const running = v.current ? `${v.current.version ?? "?"} (${v.current.sha.slice(0, 12)}, installed by update)` : `${BUILD.version}${BUILD.commit ? ` (${BUILD.commit.slice(0, 12)})` : ""}`;
+  say(`  version:  ${running}${v.trial ? `; trying ${v.trial.ref ?? v.trial.sha.slice(0, 12)}` : ""}`);
+  try {
+    const u = updateSettings(existingUpdates(home));
+    say(`  updates:  ${u.mode === "carrier" ? `carrier-managed, from ${u.source}` : "off"}`);
+  } catch (err) {
+    say(`  updates:  invalid (${(err as Error).message})`);
+  }
   say(`  service:  ${svc.kind ?? "not installed"}${svc.kind ? (svc.running ? `, running (pid ${svc.pid})` : ", not running") : ""}${svc.detail ? ` [${svc.detail}]` : ""}`);
   say(`  log:      ${home.logFile}`);
 }
@@ -318,7 +363,7 @@ async function main() {
     return;
   }
   if (args.version || cmd === "version") {
-    say(VERSION);
+    say(BUILD.commit ? `${VERSION} ${BUILD.commit}` : VERSION);
     return;
   }
   switch (cmd) {
@@ -326,6 +371,8 @@ async function main() {
       return install(args);
     case "run":
       return runRunner(homeOf(args), createLogger());
+    case "supervise":
+      return supervise(homeOf(args), createLogger(), realpathSync(fileURLToPath(import.meta.url)));
     case "status":
       return status(args);
     case "logs":

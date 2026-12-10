@@ -90,6 +90,11 @@ export class Connection {
     this.stateDir = join(cfg.state_dir, this.id);
   }
 
+  /** Client requests (prompt turns among them) the agent has not answered yet. */
+  get inFlight(): number {
+    return this.pending.size;
+  }
+
   get attached(): boolean {
     return this.sink !== null;
   }

@@ -164,9 +164,10 @@ and stays up across updates. When carrier sends `_proxy/update {ref, sha}`:
    shas are refused. Nothing is installed from anywhere but `updates.source`.
 2. It waits until no agent is working on a turn (and the window is open), at
    most `idle_wait_s`.
-3. It runs `npm install --global --prefix <home>/versions/<sha> <source>#<sha>`
-   — next to, not over, the running version — and checks that the new build's
-   `dist/build-info.json` names exactly that commit and that `--version` runs.
+3. It runs `npm install --prefix <home>/versions/<sha> <source>#<sha>` — next
+   to, not over, the running version — and checks that the new build is
+   exactly that commit (the commit npm resolved, or the one stamped into
+   `dist/build-info.json`) and that `--version` runs.
 4. It records the build as the *trial* in `<home>/versions.json` and exits
    with code 75. The supervisor starts the trial and keeps it when it
    registers with carrier within `verify_timeout_s`; otherwise it stops it and

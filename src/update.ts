@@ -11,7 +11,7 @@
  *   1. waits until no agent connection is open (at most `idle_wait_s`, and
  *      inside `window` when one is set),
  *   2. installs that exact commit into <home>/versions/<sha> (the running
- *      version is not touched),
+ *      version is not touched) and checks npm resolved that commit,
  *   3. checks the new build starts and is the commit that was asked for,
  *   4. records it as the *trial* version in <home>/versions.json and exits
  *      with EXIT_SWITCH; the supervisor (supervisor.ts) starts the trial and
@@ -22,7 +22,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readBuildInfo } from "./buildinfo.js";
 import type { Home } from "./home.js";
@@ -160,9 +160,9 @@ export function pruneVersions(home: Home, v: Versions): void {
   for (const name of entries) if (!keep.has(name)) rmSync(join(versionsDir(home), name), { recursive: true, force: true });
 }
 
-/** dist/cli.js of a package installed with `npm install -g --prefix <prefix>` (layout differs on Windows). */
+/** dist/cli.js of the package installed into `prefix` (local layout; also the global one). */
 export function installedCli(prefix: string): string | null {
-  for (const c of [join(prefix, "lib", "node_modules", "acp-web-proxy", "dist", "cli.js"), join(prefix, "node_modules", "acp-web-proxy", "dist", "cli.js")]) {
+  for (const c of [join(prefix, "node_modules", "acp-web-proxy", "dist", "cli.js"), join(prefix, "lib", "node_modules", "acp-web-proxy", "dist", "cli.js")]) {
     if (existsSync(c)) return c;
   }
   return null;
@@ -190,7 +190,11 @@ export interface UpdaterDeps {
 export function npmInstall(spec: string, prefix: string, timeoutS: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-    const child = spawn(npm, ["install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", spec], {
+    mkdirSync(prefix, { recursive: true });
+    // A plain (not --global) install into its own directory: npm then builds a
+    // git dependency with its dev dependencies, which some npm versions skip
+    // for global installs.
+    const child = spawn(npm, ["install", "--prefix", prefix, "--no-save", "--no-audit", "--no-fund", "--loglevel=error", spec], {
       stdio: ["ignore", "pipe", "pipe"],
       shell: process.platform === "win32",
       windowsHide: true,

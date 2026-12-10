@@ -3,7 +3,8 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { readBuildInfo } from "../src/buildinfo.js";
 import { WebSocketServer } from "ws";
 import { normalizeConfig } from "../src/config.js";
 import { startDial } from "../src/dial.js";
@@ -74,6 +75,18 @@ describe("updates config", () => {
     expect(runnerUpdates({ mode: "off", window: "01:00-05:00" }, undefined)).toMatchObject({ mode: "off", window: "01:00-05:00" });
     expect(runnerUpdates({ mode: "off" }, "carrier")).toMatchObject({ mode: "carrier" });
     expect(() => runnerUpdates(undefined, "sometimes")).toThrow();
+  });
+});
+
+describe("build info", () => {
+  it("takes the commit npm resolved for a git install when the build could not stamp it", () => {
+    const prefix = mkdtempSync(join(tmpdir(), "acpwp-npm-"));
+    const cli = fakeBuild(prefix, "");
+    writeFileSync(
+      join(prefix, "lib", "node_modules", ".package-lock.json"),
+      JSON.stringify({ packages: { "node_modules/acp-web-proxy": { resolved: `git+ssh://git@github.com/comtihon/acp-web-proxy.git#${SHA_B}` } } }),
+    );
+    expect(readBuildInfo(dirname(cli))).toEqual({ version: "9.9.9", commit: SHA_B });
   });
 });
 

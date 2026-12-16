@@ -79,6 +79,11 @@ agents:
 
 More in [`examples/`](examples).
 
+**Container images.** [`images/claude`](images/claude/Dockerfile) (Claude Code via
+`claude-agent-acp`) and [`images/codex`](images/codex/Dockerfile) (Codex via `codex-acp`)
+run an agent behind the proxy in listen or runner mode; build, login and
+Cloud Run notes in [docs/images.md](docs/images.md).
+
 ## Protocol
 
 ### Handshake

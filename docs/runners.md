@@ -189,8 +189,9 @@ service installed by 0.4.x) refuses updates: run `install` once more.
 ### Releases
 
 A release is a git tag `vX.Y.Z` on a commit of `main` whose `package.json` has
-version `X.Y.Z`; pushing the tag runs the tests and creates a GitHub release
-that names the commit. Tags are never moved: a runner installs the commit, not
+version `X.Y.Z`. CI creates it after every merge to `main` whose full suite
+passes, together with a GitHub release that names the commit; publishing a
+release does not update any runner. Tags are never moved: a runner installs the commit, not
 the tag, and checks it got that commit.
 
 ## Local policy

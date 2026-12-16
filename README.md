@@ -256,10 +256,11 @@ npm run smoke     # end-to-end check of the built CLI (test/smoke.mjs)
 
 CI runs in tiers (`.github/workflows/ci.yml`): `pr-gate` on every PR and push
 (lint, typecheck, tests, actionlint, gitleaks, osv-scanner), `full-suite` on
-pushes to main and tags, PRs labelled `full-ci`, dispatch and weekly (pack +
+pushes to main, PRs labelled `full-ci`, dispatch and weekly (pack +
 install + smoke test on Node 20 and 22, coverage, the carrier proof
 cross-check).
 
-Releases: bump `version` in package.json, merge, then tag the merge commit
-`vX.Y.Z` and push the tag; CI runs the full suite on the tag's commit and only
-then publishes a GitHub release.
+Releases are automatic: once the full suite passes on a push to main, CI tags
+that commit `vX.Y.Z` (the version in package.json), smoke-tests its packed
+tarball, publishes a GitHub release and pushes a `[skip ci]` patch bump to main.
+For a minor or major release, set `version` in the PR.

@@ -1,0 +1,59 @@
+# Dependabot version updates, weekly. Minor and patch updates are grouped into
+# one PR per ecosystem; each major update gets its own PR. Security updates
+# (enabled in the repo settings) come as their own PRs.
+#
+# What happens next (.github/workflows/dependabot-*.yml): patch/minor PRs are
+# merged once CI is green and then released; majors are labelled
+# `dependabot-major` and wait for the major-update agent. Actions stay pinned
+# by SHA: Dependabot updates the SHA and its version comment.
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      npm-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  # Base image of the Dockerfile (node:22-slim).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      docker-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]

@@ -20,6 +20,11 @@ import { silentLogger } from "../src/log.js";
 
 const VERIFIER = resolve(__dirname, "fixtures/carrier_proof.py");
 const python = spawnSync("python3", ["-c", "import jwt, cryptography"]).status === 0;
+// The full CI tier sets ACP_PROXY_REQUIRE_PYTHON=1: there a missing verifier
+// fails the run instead of silently skipping the cross-check against carrier.
+if (!python && process.env.ACP_PROXY_REQUIRE_PYTHON === "1") {
+  throw new Error("ACP_PROXY_REQUIRE_PYTHON=1 but python3 with PyJWT and cryptography is not available");
+}
 
 /** Verify proofs with carrier's own verification code (Python, PyJWT). */
 function carrierVerify(cases: Array<Record<string, unknown>>): Array<{ ok: boolean; thumbprint?: string; error?: string }> {

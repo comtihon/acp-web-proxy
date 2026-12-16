@@ -1,39 +1,88 @@
+# Release: push a tag vX.Y.Z (matching package.json) to publish a GitHub
+# release. Carrier pins runners to the tag's commit, so a tag must never be
+# moved; operators then run set_runner_proxy_version(ref, sha).
+#
+# Called by ci.yml only:
+#   - `release`           tag push, after `full-suite` passed in the same run
+#                         (the tag's exact commit); publish: true.
+#   - `release (dry run)` PR labelled `full-ci` or a CI workflow_dispatch;
+#                         publish: false: version check, build, stamp check,
+#                         pack + smoke test, tarball uploaded as a workflow
+#                         artifact; no release.
+# No trigger of its own on purpose: publishing must go through the full tier.
+# Jobs declare no permissions; they inherit the caller job's.
 name: Release
 
-# Push a tag vX.Y.Z (matching package.json) to publish a GitHub release.
-# Carrier pins runners to the tag's commit, so a tag must never be moved.
 on:
-  push:
-    tags: ["v*.*.*"]
-
-permissions:
-  contents: write
+  workflow_call:
+    inputs:
+      publish:
+        description: Create the GitHub release. false = dry run.
+        type: boolean
+        required: true
 
 jobs:
   release:
+    name: verify, release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
+
       - name: Tag matches package.json
+        id: version
+        env:
+          PUBLISH: ${{ inputs.publish }}
         run: |
           want="v$(node -p 'require("./package.json").version')"
-          if [ "$want" != "$GITHUB_REF_NAME" ]; then
-            echo "tag $GITHUB_REF_NAME does not match package.json ($want)" >&2
-            exit 1
+          echo "tag=$want" >> "$GITHUB_OUTPUT"
+          echo "Release $want (publish=$PUBLISH)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISH" = true ]; then
+            if [ "$want" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match package.json ($want)"
+              exit 1
+            fi
+            # A release commit must be on main: carrier runs whatever the tag names.
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main"
+              exit 1
+            fi
+          elif git rev-parse -q --verify "refs/tags/$want" >/dev/null; then
+            echo "::notice::$want already exists: bump package.json before tagging a release from this change"
           fi
+
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
-      - run: npm test
-      - name: Build info is stamped with the tag's commit
+
+      - name: Build info is stamped with the commit
         run: test "$(node -p 'require("./dist/build-info.json").commit')" = "$GITHUB_SHA"
+
+      - name: Pack and smoke-test the installed tarball
+        env:
+          SMOKE_EXPECT_COMMIT: ${{ github.sha }}
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/acp-web-proxy-*.tgz
+          npm run smoke -- "$RUNNER_TEMP/prefix/bin/acp-web-proxy"
+
+      - name: Upload tarball (dry run)
+        if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: acp-web-proxy-${{ steps.version.outputs.tag }}-dry-run
+          path: ${{ runner.temp }}/acp-web-proxy-*.tgz
+          retention-days: 3
+
       - name: Create release
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

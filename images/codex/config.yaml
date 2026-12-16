@@ -1,0 +1,11 @@
+# Listen mode (the image's default command): carrier, or any ACP client,
+# connects to ws://<host>:8000/acp with `Authorization: Bearer $ACP_PROXY_TOKEN`.
+# Runner mode (`run`) ignores this file and uses $ACP_WEB_PROXY_HOME/config.yaml.
+listen: {host: 0.0.0.0, port: 8000, path: /acp}
+tokens: [env:ACP_PROXY_TOKEN]
+default_agent: codex
+idle_timeout_s: 900          # carrier restart / network blip window
+agents:
+  codex:
+    command: [codex-acp]
+    cwd: /workspace

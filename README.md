@@ -247,11 +247,19 @@ fills that gap until the RFD's `Last-Event-ID` resumption lands.
 
 ```bash
 npm install
+npm run lint      # ESLint (typescript-eslint)
+npm run typecheck # src and tests
 npm test          # vitest; uses a fake ACP agent (test/fixtures/fake-agent.mjs)
 npm run build     # also writes dist/build-info.json (version + git commit)
-npm run typecheck
+npm run smoke     # end-to-end check of the built CLI (test/smoke.mjs)
 ```
 
+CI runs in tiers (`.github/workflows/ci.yml`): `pr-gate` on every PR and push
+(lint, typecheck, tests, actionlint, gitleaks, osv-scanner), `full-suite` on
+pushes to main and tags, PRs labelled `full-ci`, dispatch and weekly (pack +
+install + smoke test on Node 20 and 22, coverage, the carrier proof
+cross-check).
+
 Releases: bump `version` in package.json, merge, then tag the merge commit
-`vX.Y.Z` and push the tag; the Release workflow tests it and publishes a GitHub
-release.
+`vX.Y.Z` and push the tag; CI runs the full suite on the tag's commit and only
+then publishes a GitHub release.

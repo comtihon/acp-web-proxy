@@ -1,30 +1,221 @@
+# CI/CD for acp-web-proxy, in tiers:
+#
+#   cheap tier  every PR and push: actionlint, ESLint, tsc (src + tests),
+#               vitest, gitleaks, OSV. Aggregated by `pr-gate`: the
+#               branch-protection check.
+#   full tier   push to main or a release tag, PR labelled `full-ci`,
+#               workflow_dispatch, weekly schedule: build, npm pack, install
+#               the tarball like a user would and smoke-test the installed CLI
+#               end to end (Node 20 and 22); the whole vitest suite on Node 22
+#               with the carrier proof cross-check required, plus coverage.
+#               Aggregated by `full-suite`.
+#   release     push of a tag vX.Y.Z only, after `pr-gate` and `full-suite`
+#               passed in this same run, i.e. on the tag's exact commit:
+#               GitHub release, as before. A `full-ci` PR or a dispatch runs
+#               the same workflow as a dry run.
+#   weekly      cheap + full tier, no release. Adds signal a PR cannot give:
+#               setup-node resolves the newest 20.x/22.x, the smoke test
+#               installs the packed tarball with registry-resolved dependency
+#               ranges (what `npm i -g acp-web-proxy` gets, not the lockfile),
+#               and new OSV advisories land against an unchanged lockfile.
+#
+# Event parity: every job that does not run on a plain PR says which run covers
+# it, so a red on main is never something a PR could not have seen.
 name: CI
 
 on:
   pull_request:
+    branches: ["main"]
+    types: [opened, synchronize, reopened, labeled]
   push:
-    branches: [main]
+    branches: ["main"]
+    # Carrier pins runners to a release tag's commit: pushing vX.Y.Z (matching
+    # package.json) publishes the GitHub release once this run is green.
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+  schedule:
+    - cron: "29 5 * * 1" # Monday 05:29 UTC
+
+# Supersede older runs of the same PR. Pushes (main, tags) are never
+# cancelled: a cancelled tag run would skip its release.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  NODE_VERSION: "20" # lowest supported (package.json engines >=20)
+
 jobs:
-  test:
+  # ---------------------------------------------------------------- cheap tier
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run actionlint
+        run: |
+          curl -sSfL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -color
+
+  check:
+    name: lint, typecheck, unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: ESLint (errors fail, baseline warnings are reported)
+        run: npm run lint
+      - name: Typecheck (src and tests)
+        run: npm run typecheck
+      # The whole vitest suite: it is fast (~20 s) and its "integration" tests
+      # use in-process servers and the fake agent, no external services. The
+      # carrier proof cross-check skips without python3 + PyJWT; the full tier
+      # requires it.
+      - name: Unit tests
+        run: npm test
+
+  security:
+    name: security (gitleaks, OSV)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # gitleaks scans the whole history
+      - name: gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git . --redact --no-banner
+      - name: osv-scanner on package-lock.json (baseline in osv-scanner.toml)
+        run: |
+          curl -sSfL -o osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  osv-scanner" | sha256sum -c -
+          chmod +x osv-scanner
+          ./osv-scanner scan source -r .
+
+  pr-gate:
+    name: pr-gate
+    if: ${{ !cancelled() }}
+    needs: [actionlint, check, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: All cheap-tier jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+
+  # ----------------------------------------------------------------- full tier
+  # Push to main or a tag, `full-ci` label, workflow_dispatch, weekly. A plain
+  # PR gets the same signal by adding the `full-ci` label.
+  build:
+    name: build + smoke test (Node ${{ matrix.node }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     strategy:
       fail-fast: false
       matrix:
-        # macOS: some older tests compare temp paths that macOS reaches
-        # through /private; add it back once they resolve real paths.
-        os: [ubuntu-latest]
+        # Linux only: some tests compare temp paths that macOS reaches through
+        # /private, and Windows spawn tests need a Windows runner. Add them
+        # back once the tests resolve real paths.
         node: [20, 22]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
-      - run: npm test
+      - name: Build info is stamped with this commit
+        run: test "$(node -p 'require("./dist/build-info.json").commit')" = "$GITHUB_SHA"
+      - name: Pack and install the tarball like a user would
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/acp-web-proxy-*.tgz
+      - name: Smoke test the installed CLI (version, serve, ACP turn over WebSocket)
+        env:
+          SMOKE_EXPECT_COMMIT: ${{ github.sha }}
+        run: npm run smoke -- "$RUNNER_TEMP/prefix/bin/acp-web-proxy"
+
+  coverage:
+    name: full tests + coverage (Node 22, carrier verifier)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      # test/fixtures/carrier_proof.py is carrier's own proof verifier: the
+      # runner's DPoP-style proofs are checked against it, not just against
+      # our own reading of the spec.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check "pyjwt[crypto]>=2.8,<3"
+      - run: npm ci
+      - name: vitest --coverage (proof cross-check must run, not skip)
+        env:
+          ACP_PROXY_REQUIRE_PYTHON: "1"
+        run: |
+          npm run test:coverage
+          # shellcheck disable=SC2016 # ${...} is a JS template literal, not shell
+          node -e 'const t=require("./coverage/coverage-summary.json").total; console.log(`### Coverage: ${t.lines.pct}% lines, ${t.branches.pct}% branches`)' >> "$GITHUB_STEP_SUMMARY"
+
+  full-suite:
+    name: full-suite
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+    needs: [pr-gate, build, coverage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Cheap and full tier passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+
+  # ------------------------------------------------------------------- release
+  # Tag push only, gated on `full-suite` of this run, so on the tag's exact
+  # commit. Covered on PRs by `release (dry run)` below.
+  release:
+    name: release
+    needs: [full-suite]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      publish: true
+
+  # Same workflow, publishing off: on a `full-ci` PR or a dispatch. Catches a
+  # broken version check, build stamp or package before a tag does.
+  release-dry-run:
+    name: release (dry run)
+    needs: [full-suite]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release.yml
+    with:
+      publish: false

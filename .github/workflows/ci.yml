@@ -3,16 +3,18 @@
 #   cheap tier  every PR and push: actionlint, ESLint, tsc (src + tests),
 #               vitest, gitleaks, OSV. Aggregated by `pr-gate`: the
 #               branch-protection check.
-#   full tier   push to main or a release tag, PR labelled `full-ci`,
+#   full tier   push to main, PR labelled `full-ci`,
 #               workflow_dispatch, weekly schedule: build, npm pack, install
 #               the tarball like a user would and smoke-test the installed CLI
 #               end to end (Node 20 and 22); the whole vitest suite on Node 22
 #               with the carrier proof cross-check required, plus coverage.
 #               Aggregated by `full-suite`.
-#   release     push of a tag vX.Y.Z only, after `pr-gate` and `full-suite`
-#               passed in this same run, i.e. on the tag's exact commit:
-#               GitHub release, as before. A `full-ci` PR or a dispatch runs
-#               the same workflow as a dry run.
+#   release     push to main only, after `pr-gate` and `full-suite` passed
+#               in this same run: tag vX.Y.Z (= package.json), GitHub release,
+#               `[skip ci]` patch bump, pushed with the release deploy key.
+#               One at a time. A `full-ci` PR or a dispatch runs the same
+#               workflow as a dry run. Tags are created by the release only:
+#               a hand-pushed tag no longer starts a release.
 #   weekly      cheap + full tier, no release. Adds signal a PR cannot give:
 #               setup-node resolves the newest 20.x/22.x, the smoke test
 #               installs the packed tarball with registry-resolved dependency
@@ -28,16 +30,15 @@ on:
     branches: ["main"]
     types: [opened, synchronize, reopened, labeled]
   push:
+    # Branches only: the release's own tag push must not start a run (it is
+    # made with a deploy key, whose pushes do trigger workflows).
     branches: ["main"]
-    # Carrier pins runners to a release tag's commit: pushing vX.Y.Z (matching
-    # package.json) publishes the GitHub release once this run is green.
-    tags: ["v*.*.*"]
   workflow_dispatch:
   schedule:
     - cron: "29 5 * * 1" # Monday 05:29 UTC
 
-# Supersede older runs of the same PR. Pushes (main, tags) are never
-# cancelled: a cancelled tag run would skip its release.
+# Supersede older runs of the same PR. Pushes to main are never cancelled: a
+# cancelled main run would skip its release.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
   cancel-in-progress: true
@@ -121,7 +122,7 @@ jobs:
           for r in $RESULTS; do [ "$r" = success ] || exit 1; done
 
   # ----------------------------------------------------------------- full tier
-  # Push to main or a tag, `full-ci` label, workflow_dispatch, weekly. A plain
+  # Push to main, `full-ci` label, workflow_dispatch, weekly. A plain
   # PR gets the same signal by adding the `full-ci` label.
   build:
     name: build + smoke test (Node ${{ matrix.node }})
@@ -196,20 +197,28 @@ jobs:
           for r in $RESULTS; do [ "$r" = success ] || exit 1; done
 
   # ------------------------------------------------------------------- release
-  # Tag push only, gated on `full-suite` of this run, so on the tag's exact
-  # commit. Covered on PRs by `release (dry run)` below.
+  # Push to main only, gated on `full-suite` of this run. The bump commit
+  # carries [skip ci], so it starts no run. Releases never overlap: a second
+  # merge's release waits for the first (and if several queue up, GitHub keeps
+  # only the newest, which releases everything before it). Covered on PRs by
+  # `release (dry run)` below.
   release:
     name: release
     needs: [full-suite]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
     with:
       publish: true
+    secrets:
+      RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
   # Same workflow, publishing off: on a `full-ci` PR or a dispatch. Catches a
-  # broken version check, build stamp or package before a tag does.
+  # broken version check, build stamp or package before main's release does.
   release-dry-run:
     name: release (dry run)
     needs: [full-suite]

@@ -1,73 +1,134 @@
-# Release: push a tag vX.Y.Z (matching package.json) to publish a GitHub
-# release. Carrier pins runners to the tag's commit, so a tag must never be
-# moved; operators then run set_runner_proxy_version(ref, sha).
+# Release: every merge to main ships. Tag vX.Y.Z (X.Y.Z = package.json) on
+# main, smoke-test the packed tarball of exactly that commit, publish a GitHub
+# release naming the commit, then push a `[skip ci]` patch bump to main, the
+# same model as ai-agents-carrier. Carrier pins runners to a tag's commit, so a
+# tag is never moved; operators then run set_runner_proxy_version(ref, sha).
+# A release is only published: no runner moves until carrier is told to.
 #
 # Called by ci.yml only:
-#   - `release`           tag push, after `full-suite` passed in the same run
-#                         (the tag's exact commit); publish: true.
+#   - `release`           push to main, after `full-suite` passed in the same
+#                         run; publish: true. One release at a time
+#                         (concurrency group in ci.yml).
 #   - `release (dry run)` PR labelled `full-ci` or a CI workflow_dispatch;
 #                         publish: false: version check, build, stamp check,
 #                         pack + smoke test, tarball uploaded as a workflow
-#                         artifact; no release.
+#                         artifact; no tag, no release, no bump.
 # No trigger of its own on purpose: publishing must go through the full tier.
 # Jobs declare no permissions; they inherit the caller job's.
+#
+# Which commit is released: the tested commit, or main's tip when everything
+# after the tested commit is release-bot bump commits (version files only).
+# That happens when two merges land close together: the first release bumps
+# package.json on top of the second merge, and the second release then tags
+# that bump commit, so the tag still matches package.json. If main has moved
+# past the tested commit with anything else, this run steps aside: the newer
+# commit's own run (queued behind this one) releases it.
 name: Release
 
 on:
   workflow_call:
     inputs:
       publish:
-        description: Create the GitHub release. false = dry run.
+        description: Tag, create the GitHub release and bump. false = dry run.
         type: boolean
         required: true
+    secrets:
+      RELEASE_DEPLOY_KEY:
+        description: >-
+          Private half of the write deploy key that pushes the tag and the bump
+          commit. Required when publish is true; the dry run gets none.
+        required: false
 
 jobs:
   release:
-    name: verify, release
+    name: verify, release, bump
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # The tag and the bump commit are pushed over SSH with a write deploy key:
+      # main's ruleset exempts only that key, because a personal repo's ruleset
+      # cannot exempt GitHub Actions. Unlike GITHUB_TOKEN pushes, these trigger
+      # workflows: the bump commit carries [skip ci], and ci.yml's push trigger
+      # is limited to the main branch, so the tag push starts nothing.
+      - name: Require the deploy key when publishing
+        if: inputs.publish
+        env:
+          HAS_KEY: ${{ secrets.RELEASE_DEPLOY_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::secret RELEASE_DEPLOY_KEY is not set: the tag and bump pushes would be refused"; exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # Empty on a dry run: checkout then uses GITHUB_TOKEN.
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+          persist-credentials: true
+
+      - name: Pick the commit to release
+        if: inputs.publish
+        run: |
+          git fetch --no-tags origin main
+          tip=$(git rev-parse origin/main)
+          # A release commit must be on main: carrier runs whatever the tag names.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$tip"; then
+            echo "::error::$GITHUB_SHA is not on main"; exit 1
+          fi
+          others=$(git log --format='%H %s' "$GITHUB_SHA..$tip" \
+            | grep -vE '^[0-9a-f]{40} chore: bump version to [0-9]+\.[0-9]+\.[0-9]+ \[skip ci\]$' || true)
+          files=$(git diff --name-only "$GITHUB_SHA" "$tip" \
+            | grep -vxE 'package\.json|package-lock\.json' || true)
+          if [ -n "$others" ] || [ -n "$files" ]; then
+            echo "::notice::main moved past $GITHUB_SHA with other changes; the newer commit's run releases them"
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          git checkout -q --detach "$tip"
+          echo "Releasing $tip (tested: $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: env.SKIP != 'true'
         with:
           node-version: 22
           cache: npm
 
-      - name: Tag matches package.json
+      - name: Version from package.json, not yet released
+        if: env.SKIP != 'true'
         id: version
         env:
           PUBLISH: ${{ inputs.publish }}
         run: |
-          want="v$(node -p 'require("./package.json").version')"
+          version=$(node -p 'require("./package.json").version')
+          want="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$want" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Release $want (publish=$PUBLISH)" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$PUBLISH" = true ]; then
-            if [ "$want" != "$GITHUB_REF_NAME" ]; then
-              echo "::error::tag $GITHUB_REF_NAME does not match package.json ($want)"
+          if git rev-parse -q --verify "refs/tags/$want" >/dev/null; then
+            if [ "$PUBLISH" = true ]; then
+              echo "::error::$want already exists at $(git rev-list -n1 "$want"); tags are never moved. Set package.json to the next version."
               exit 1
             fi
-            # A release commit must be on main: carrier runs whatever the tag names.
-            git fetch --no-tags origin main
-            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-              echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main"
-              exit 1
-            fi
-          elif git rev-parse -q --verify "refs/tags/$want" >/dev/null; then
-            echo "::notice::$want already exists: bump package.json before tagging a release from this change"
+            echo "::notice::$want already exists: main's release would refuse it"
           fi
 
-      - run: npm ci
-      - run: npm run build
+      - name: Build
+        if: env.SKIP != 'true'
+        run: |
+          npm ci
+          npm run build
 
       - name: Build info is stamped with the commit
-        run: test "$(node -p 'require("./dist/build-info.json").commit')" = "$GITHUB_SHA"
+        if: env.SKIP != 'true'
+        env:
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: test "$(node -p 'require("./dist/build-info.json").commit')" = "$COMMIT"
 
       - name: Pack and smoke-test the installed tarball
+        if: env.SKIP != 'true'
         env:
-          SMOKE_EXPECT_COMMIT: ${{ github.sha }}
+          SMOKE_EXPECT_COMMIT: ${{ steps.version.outputs.commit }}
         run: |
           npm pack --pack-destination "$RUNNER_TEMP"
           npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/acp-web-proxy-*.tgz
@@ -81,13 +142,40 @@ jobs:
           path: ${{ runner.temp }}/acp-web-proxy-*.tgz
           retention-days: 3
 
-      - name: Create release
-        if: inputs.publish
+      - name: Tag and create release
+        if: inputs.publish && env.SKIP != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          COMMIT: ${{ steps.version.outputs.commit }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --notes "Commit: \`$GITHUB_SHA\`
+          git tag "$TAG" "$COMMIT"
+          git push origin "refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --generate-notes \
+            --notes "Commit: \`$COMMIT\`
 
           Carrier operators: set this version with
-          \`set_runner_proxy_version(ref=\"$GITHUB_REF_NAME\", sha=\"$GITHUB_SHA\")\`."
+          \`set_runner_proxy_version(ref=\"$TAG\", sha=\"$COMMIT\")\`."
+
+      - name: Bump patch version on main
+        if: inputs.publish && env.SKIP != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          IFS=. read -r major minor patch <<< "$VERSION"
+          next="$major.$minor.$((patch + 1))"
+          npm version "$next" --no-git-tag-version --allow-same-version
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "chore: bump version to $next [skip ci]"
+          # A merge can land while this job runs: rebase the bump (version
+          # files only) onto the new main and retry rather than fail.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            echo "push refused (attempt $attempt): rebasing onto main"
+            sleep $((attempt * 3))
+            git fetch --no-tags origin main
+            git rebase origin/main
+          done
+          echo "::error::could not push the version bump to main"; exit 1

@@ -46,9 +46,11 @@ assume POSIX paths and fail on Windows; CI runs on Linux.
   own commit.
 - One concern per PR. No drive-by refactors, renames or reformatting of code
   you are not otherwise changing.
-- Releases: bump `version` in `package.json` in the PR; after merge a
-  maintainer tags the merge commit `vX.Y.Z`. Never create, move or delete tags:
-  carrier pins runners to a tag's commit.
+- Releases are automatic: every merge to `main` that passes `full-suite` is
+  tagged `vX.Y.Z` with `package.json`'s version, published as a GitHub
+  release, and followed by a `[skip ci]` patch bump on `main`. Do not touch
+  `version` for a patch; for a minor or major release set it in the PR. Never
+  create, move or delete tags: carrier pins runners to a tag's commit.
 - Update `README.md` / `docs/runners.md` in the same PR when protocol, config
   keys, CLI flags or security behaviour change.
 
@@ -63,7 +65,7 @@ assume POSIX paths and fail on Windows; CI runs on Linux.
    anything a released install depends on, add the `full-ci` label to the PR:
    it runs `full-suite` (pack, install, smoke test on Node 20 and 22, coverage,
    the carrier verifier cross-check) and the release dry run. `full-suite`
-   also runs on every push to `main` and every tag.
+   also runs on every push to `main`, before its release.
 5. Docs updated; PR description says what changed, why, and how it was tested.
 
 ## TypeScript

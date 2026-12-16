@@ -6,7 +6,10 @@
 # A release is only published: no runner moves until carrier is told to.
 #
 # Called by ci.yml only:
-#   - `release`           push to main, after `full-suite` passed in the same
+#   - `release`           push to main, or a CI workflow_dispatch on main
+#                         with release=true (how a Dependabot merge, made with
+#                         GITHUB_TOKEN and so without a push run, gets
+#                         released), after `full-suite` passed in the same
 #                         run; publish: true. One release at a time
 #                         (concurrency group in ci.yml).
 #   - `release (dry run)` PR labelled `full-ci` or a CI workflow_dispatch;

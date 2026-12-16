@@ -1,0 +1,73 @@
+# osv-scanner baseline: advisories that were already open when the security
+# gate was introduced (2026-12-16). Each entry pins an exact package VERSION,
+# so upgrading the package drops it out of the baseline and the new version is
+# scanned normally; a vulnerable package or version not listed here fails CI.
+# Every entry expires on 2027-03-31: after that the gate goes red until the
+# package is upgraded or the entry is renewed with a reason.
+# All entries are dev dependencies (the vitest 2 toolchain); none ships in the
+# published package. Upgrading to vitest 4 clears all of them.
+# Regenerate: osv-scanner scan source -r --format json . (see CI security job).
+
+[[PackageOverrides]]
+name = "@vitest/mocker"
+version = "2.1.9"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction, dev only: via vitest 2: GHSA-82fw-gwwq-j7x9, GHSA-qxg6-89mg-rqv8"
+
+[[PackageOverrides]]
+name = "esbuild"
+version = "0.21.5"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction, dev only: via vite 5 / vitest 2 (no dev server is run): GHSA-67mh-4wv8-2f99"
+
+[[PackageOverrides]]
+name = "glob"
+version = "10.5.0"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "open at gate introduction, dev only: added with the coverage job, via @vitest/coverage-v8 2.1.9 > test-exclude: GHSA-3g3m-2fjr-6pw4, GHSA-c6wh-w8c3-cv3g"
+
+[[PackageOverrides]]
+name = "minimatch"
+version = "10.2.6"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "open at gate introduction, dev only: added with the coverage job, via @vitest/coverage-v8 2.1.9 > test-exclude: GHSA-c859-jr93-m5j4, GHSA-g3hv-75wg-m249"
+
+[[PackageOverrides]]
+name = "minimatch"
+version = "9.0.9"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "open at gate introduction, dev only: added with the coverage job, via @vitest/coverage-v8 2.1.9 > test-exclude: GHSA-c859-jr93-m5j4, GHSA-g3hv-75wg-m249"
+
+[[PackageOverrides]]
+name = "tinypool"
+version = "1.1.1"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction, dev only: via vitest 2 (no untrusted worker options): GHSA-5gmw-xhrv-c9v3, GHSA-85c8-ppgw-ccpr"
+
+[[PackageOverrides]]
+name = "vite"
+version = "5.4.21"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction, dev only: via vitest 2 (no dev server is run): GHSA-4w7w-66w2-5vf9, GHSA-587h-7wmj-h5pm, GHSA-698v-4r3x-3vcv, GHSA-9jrq-w75r-8gcw, GHSA-fx2h-pf6j-xcff, GHSA-r825-w8mm-5pxw, GHSA-rq7h-c2jc-7f22, GHSA-v6wh-96g9-6wx3"
+
+[[PackageOverrides]]
+name = "vitest"
+version = "2.1.9"
+ecosystem = "npm"
+effectiveUntil = 2027-03-31
+vulnerability.ignore = true
+reason = "pre-existing at gate introduction, dev only: test runner (vitest 2; fixes need vitest >=3.2.6/4): GHSA-5xrq-8626-4rwp, GHSA-82fw-gwwq-j7x9"

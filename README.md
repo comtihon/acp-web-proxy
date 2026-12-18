@@ -225,6 +225,49 @@ Both default to `true`; `install` turns them off, so a remote client cannot
 choose commands or environment variables on your machine. String values may
 also be `file:PATH` (the file's trimmed contents).
 
+### Error reporting (Sentry, opt-in)
+
+Off by default. Set a DSN to report the proxy's own crashes and error log
+lines to Sentry (listen mode, `run` and `supervise`; other commands never
+report):
+
+| Environment | config.yaml | Default |
+|---|---|---|
+| `SENTRY_DSN` | `sentry.dsn` | empty = off |
+| `SENTRY_ENVIRONMENT` | `sentry.environment` | unset |
+| `SENTRY_TRACES_SAMPLE_RATE` | `sentry.traces_sample_rate` | `0` (no traces) |
+
+```yaml
+sentry:
+  dsn: env:ACP_PROXY_SENTRY_DSN   # or the DSN itself; SENTRY_DSN in the environment wins
+  environment: home-lab
+```
+
+The release is `acp-web-proxy@<version>+<commit>` (the commit stamped at
+build, `ACP_WEB_PROXY_COMMIT` in images). Events are flushed before the
+proxy, the runner or the supervisor exits, including the runner's exit to
+switch versions.
+
+The proxy relays frames with users' code, prompts and secrets, so reporting is
+deliberately narrow:
+
+- only uncaught exceptions, unhandled rejections and `error`-level log lines
+  (their message and a few structured fields such as `connection`, `agent`,
+  `code`, `err`; never `stderr` tails); no console, HTTP or fetch
+  breadcrumbs, no performance data unless you set a sample rate;
+- no frames, request bodies, headers, cookies, local variables, user data or
+  host name (all of the SDK's data collection is off);
+- every string is scrubbed before sending: the configured `tokens`, the
+  runner credential and poll token, `Bearer …`/`Basic …` values, JWTs, URL
+  query strings (pre-signed URLs), credentials in URLs, quoted JSON snippets
+  from parse errors and the home directory; values under keys such as
+  `token`, `authorization`, `credential`, `password` or `secret` are dropped.
+
+`SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` and
+`SENTRY_TRACES_SAMPLE_RATE` are removed from agents' environments, so an
+agent (or the tests it runs) does not report into the proxy's project; give an
+agent its own under `agents.<name>.env` if it needs one.
+
 ### Agent identity (carrier credential broker)
 
 Carrier can give an agent a run-scoped grant and URLs of its broker

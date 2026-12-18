@@ -30,6 +30,7 @@
     "prepare": "npm run build"
   },
   "dependencies": {
+    "@sentry/node": "^11.28.0",
     "ws": "^8.23.3",
     "yaml": "^2.6.1"
   },

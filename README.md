@@ -41,6 +41,14 @@ Asking an agent works too — e.g. tell Claude Code *"install acp-web-proxy and
 connect it to https://carrier.example.com"*; it follows [INSTALL.md](INSTALL.md).
 How enrollment, revocation and reconnects work: [docs/runners.md](docs/runners.md).
 
+**Pre-authorised machines.** If carrier's definition repository lists this
+machine's device key in a runner file, carrier approves the enrollment
+automatically, without the number: the runner's enrollment poll proves it holds
+that key. `acp-web-proxy runner key` prints the public key (JSON with
+`device_key` and `device_key_thumbprint`, never the private half) for an admin
+to paste into the runner file. See
+[docs/runners.md#pre-authorised-machines](docs/runners.md#pre-authorised-machines).
+
 **Updates.** Carrier can ask a connected runner to move to a release
 (`vX.Y.Z`, pinned to its commit); the runner installs it next to the running
 version, waits until no agent is busy, switches over and rolls back on its own

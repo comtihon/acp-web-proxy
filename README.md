@@ -249,6 +249,26 @@ broker:
 Unset or empty (an `env:` reference to an unset variable): URLs are passed
 through untouched. Runners set this up themselves (see docs/runners.md).
 
+#### Read-only git credentials
+
+With `broker` set, the proxy also points git's credential helper for
+`https://github.com` at itself (`acp-web-proxy git-credential`, through
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` in the agent's
+environment, appended to any the environment already has; the agent's own
+git config is untouched, and `GIT_TERMINAL_PROMPT=0` unless set). When carrier
+marks a brokered server with `git_credentials` in
+`_meta.carrier.mcp_servers`, `session/new` writes that server's forwarder URL
+and grant to a per-connection file (0600, named in `ACP_GIT_CREDENTIALS_FILE`).
+When git needs credentials, the helper POSTs to
+`<forwarder>/mcp/proxy/<server>/git-credentials`; the forwarder adds the
+identity proof and carrier answers with a short-lived, read-only token for the
+step's repositories. So `git clone https://github.com/<owner>/<repo>.git`
+works for the agent while the token never enters its context, a URL or
+`.git/config`. The helper sends the grant only to the loopback forwarder and
+only for `https://github.com`; without a marked server it answers nothing and
+git fails as it would without credentials. Pushing is not covered: carrier
+hands out read access only.
+
 ## Relation to ACP's remote transport
 
 ACP's draft *Streamable HTTP & WebSocket transport* RFD defines `/acp`,

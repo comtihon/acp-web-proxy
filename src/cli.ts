@@ -17,7 +17,7 @@ import { deviceKeyFile, runRunner } from "./runner.js";
 import { supervise } from "./supervisor.js";
 import { BUILD } from "./buildinfo.js";
 import { pruneVersions, readVersions, updateSettings, writeVersions } from "./update.js";
-import { DeviceKey } from "./broker.js";
+import { DeviceKey, type PublicJwk } from "./broker.js";
 import { resolveSpawn } from "./spawnCommand.js";
 
 const USAGE = `acp-web-proxy ${VERSION} — serve a local ACP agent over WebSocket
@@ -27,6 +27,7 @@ Connect this machine to carrier (installs a background service):
   acp-web-proxy status [--json]
   acp-web-proxy logs [-n 100]
   acp-web-proxy uninstall [--purge]
+  acp-web-proxy runner key [--device-key <f>]   print this machine's public device key (JSON)
   acp-web-proxy version
 
 Serve agents directly:
@@ -355,6 +356,27 @@ async function uninstall(args: Args): Promise<void> {
   say(`Removed ${home.dir}.`);
 }
 
+// ── runner key ─────────────────────────────────────────────────────────────
+
+/** What `runner key` prints: the public device key and its RFC 7638 thumbprint, never the private half. */
+export function runnerKeyInfo(key: DeviceKey): { device_key: PublicJwk; device_key_thumbprint: string } {
+  const { kty, crv, x, y } = key.publicJwk;
+  return { device_key: { kty, crv, x, y }, device_key_thumbprint: key.thumbprint };
+}
+
+/**
+ * `runner key`: the public half of the device key the runner uses (created
+ * when missing), for an admin to list in a carrier definition repository's
+ * runner file so carrier approves this machine's enrollment automatically.
+ */
+function runnerCommand(args: Args): void {
+  const sub = args._[1];
+  if (sub !== "key") throw new Error(`usage: acp-web-proxy runner key [--home <dir>] [--device-key <file>]`);
+  const home = homeOf(args);
+  const file = typeof args["device-key"] === "string" ? String(args["device-key"]) : deviceKeyFile(home);
+  say(JSON.stringify(runnerKeyInfo(DeviceKey.loadOrCreate(file)), null, 2));
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
@@ -379,6 +401,8 @@ async function main() {
       return logs(args);
     case "uninstall":
       return uninstall(args);
+    case "runner":
+      return runnerCommand(args);
     case undefined:
       return serve(args);
     default:

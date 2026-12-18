@@ -30,7 +30,8 @@ npx -y github:comtihon/acp-web-proxy install https://carrier.example.com
    past its tool timeout.
 
 Other commands: `status [--json]`, `logs [-n N]`, `uninstall [--purge]`,
-`run` (what the service executes).
+`runner key` (prints the public device key, below), `run` (what the service
+executes).
 
 Home directory (`ACP_WEB_PROXY_HOME` overrides):
 
@@ -49,14 +50,15 @@ Files: `config.yaml`, `credentials.json` (0600), `enrollment.json`,
 runner                                   carrier                              user (carrier UI)
 POST /api/v1/acp/runners/enrollments ──► pending enrollment
   {hostname, os, arch, tz, version,      ◄── {enrollment_id, poll_token, code,
-   agents, default_agent}                     expires_at, interval_s, approve_url?}
+   agents, default_agent, device_key}         expires_at, interval_s, approve_url?}
 prints "enter 482 913"
                                                                               opens Runners → Approve device,
                                          POST …/enrollments/lookup {code} ◄── types 482913
                                          ──► {enrollment: hostname, os, agents, ip, …}
                                          POST …/enrollments/{id}/approve ◄── Approve (name, visibility, agents)
                                               {code, name, visibility, team_id, agents}
-GET …/enrollments/{id}/poll ─────────►   (Authorization: Bearer <poll_token>)
+GET …/enrollments/{id}/poll ─────────►   (Authorization: Bearer <poll_token>,
+                                          X-Carrier-Proof: <device-key proof, ath = hash of poll_token>)
   ◄── {status: "approved", runner_id, runner_name, token}   (once; afterwards 410)
 ```
 
@@ -73,6 +75,27 @@ GET …/enrollments/{id}/poll ─────────►   (Authorization: B
 
 Poll statuses: `pending`, `approved` (with token), `denied`, `expired`;
 HTTP 410 once the token was handed out, 404 for an unknown enrollment.
+
+### Pre-authorised machines
+
+Carrier approves an enrollment on its own, without the number, when one of
+its definition repositories lists this machine's device key in a runner file.
+Every poll carries an `X-Carrier-Proof` (see below) signed with the device key
+sent as `device_key`, with `htm: GET`, `htu` = the poll URL and `ath` =
+base64url SHA-256 of the poll token, so carrier knows the poller holds the
+private key. To pre-authorise a machine, run `acp-web-proxy runner key` on it
+(`--home` / `--device-key` as for `install`; the key is created when missing)
+and paste the output into the runner file. It prints JSON:
+
+```json
+{
+  "device_key": { "kty": "EC", "crv": "P-256", "x": "…", "y": "…" },
+  "device_key_thumbprint": "<RFC 7638 thumbprint>"
+}
+```
+
+It prints only the public key. A carrier without definition repositories
+ignores the header and waits for the number as before.
 
 ## Runner credential
 

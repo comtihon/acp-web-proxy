@@ -504,12 +504,16 @@ function changeList(diff: { added: string[]; modified: string[]; deleted: string
   };
 }
 
+const PROXY_SENTRY_ENV = new Set(["SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE", "SENTRY_TRACES_SAMPLE_RATE"]);
+
 /** The proxy's own environment minus its secrets. */
-function baseEnv(): Record<string, string> {
+export function baseEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
     if (k.startsWith("ACP_PROXY_")) continue;
+    // The proxy's own error reporting: an agent's (or its tests') errors must not land in it.
+    if (PROXY_SENTRY_ENV.has(k)) continue;
     out[k] = v;
   }
   return out;

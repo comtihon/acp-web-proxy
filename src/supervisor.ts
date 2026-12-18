@@ -22,6 +22,7 @@ import { parse as parseYaml } from "yaml";
 import type { Home } from "./home.js";
 import type { Logger } from "./log.js";
 import { writePid } from "./service.js";
+import { exitAfterFlush } from "./sentry.js";
 import {
   EXIT_SWITCH,
   readVersions,
@@ -90,8 +91,9 @@ export async function supervise(home: Home, log: Logger, ownCli: string, deps: S
     if (child && child.exitCode === null) child.kill(sig);
     const hard = setTimeout(() => process.exit(0), 10_000);
     hard.unref();
-    if (child) void exitOf(child).then(() => process.exit(0));
-    else process.exit(0);
+    // Queued error reports (a rollback, a crash loop) go out before the supervisor ends.
+    if (child) void exitOf(child).then(() => exitAfterFlush(0));
+    else exitAfterFlush(0);
   };
   if (!deps.maxStarts) {
     process.on("SIGTERM", () => stop("SIGTERM"));

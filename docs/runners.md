@@ -242,6 +242,26 @@ still answer permission requests automatically during a run, as they do in
 pods: connect a machine only for agents you are happy to let carrier's
 workflows drive.
 
+## Error reporting
+
+A runner can report its own crashes and error log lines to Sentry. It is off
+unless a DSN is set, either in the service's environment (`SENTRY_DSN`,
+`SENTRY_ENVIRONMENT`) or in `config.yaml`:
+
+```yaml
+sentry:
+  dsn: https://<key>@o0.ingest.sentry.io/<project>
+  environment: my-laptop
+```
+
+`install` keeps an existing `sentry:` block when it rewrites `config.yaml`.
+The supervisor and the runner it starts both report (tagged `mode:
+supervisor` / `mode: runner`): rollbacks and crash loops show up as errors,
+and queued events are flushed before either exits. The runner credential,
+the poll token and the device key never leave the machine: see
+[Error reporting](../README.md#error-reporting-sentry-opt-in) for what is
+sent and what is scrubbed.
+
 ## Isolation between agents on one machine
 
 Carrier scopes grants **per agent definition**: each step gets its own agent

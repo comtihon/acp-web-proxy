@@ -20,6 +20,7 @@ import type { Credentials, Home } from "./home.js";
 import type { Logger } from "./log.js";
 import { writePid } from "./service.js";
 import { BUILD } from "./buildinfo.js";
+import { addSentrySecrets, flushSentry } from "./sentry.js";
 import { connectedFile } from "./supervisor.js";
 import { EXIT_SWITCH, Updater, updateSettings as updateSettingsOf, resultFile, type UpdateResult, type UpdateSettings } from "./update.js";
 
@@ -125,6 +126,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
     stopping = true;
     log.info("stopping", { signal: sig });
     await dial?.close();
+    await flushSentry();
     process.exit(0);
   };
   process.on("SIGTERM", () => void stop("SIGTERM"));
@@ -142,6 +144,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         continue;
       }
       home.setStatus({ state: "waiting_for_approval", carrier_url: e.carrier_url, code: e.code, expires_at: e.expires_at, approve_url: e.approve_url });
+      addSentrySecrets(e.poll_token);
       if (pollKey === null) pollKey = enrollmentKey(home, log);
       const r = await pollEnrollment(e, fetch, pollKey);
       if (r.status === "pending" || r.status === "error") {
@@ -155,6 +158,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         continue;
       }
       if (r.status === "approved") {
+        addSentrySecrets(r.token);
         home.writeJson(home.credentialsFile, { carrier_url: e.carrier_url, runner_id: r.runner_id, runner_name: r.runner_name, token: r.token }, true);
         home.remove(home.enrollmentFile);
         log.info("approved", { runner: r.runner_id, name: r.runner_name });
@@ -170,6 +174,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       continue;
     }
 
+    addSentrySecrets(creds.token);
     const broker = await ensureDeviceKey(home, creds, log);
     let cfg: ProxyConfig;
     try {
@@ -211,6 +216,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         switchTo: async () => {
           switching = true;
           await handle?.close();
+          await flushSentry();
           process.exit(EXIT_SWITCH);
         },
       },

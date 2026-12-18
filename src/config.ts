@@ -114,7 +114,8 @@ export const DEFAULTS: Omit<ProxyConfig, "agents" | "default_agent"> = {
   policy: { allow_launch_env: true, allow_stdio_mcp: true },
 };
 
-function resolveEnv<T>(value: T, env: NodeJS.ProcessEnv): T {
+/** Replace `env:NAME` / `file:PATH` string values, recursively. */
+export function resolveEnv<T>(value: T, env: NodeJS.ProcessEnv): T {
   if (typeof value === "string") {
     if (value.startsWith("env:")) {
       const name = value.slice(4);

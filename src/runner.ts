@@ -53,6 +53,21 @@ export function deviceKeyFile(home: Home): string {
 }
 
 /**
+ * The device key that signs enrollment polls, loaded (or created) at the path
+ * `install` used for the enrollment's `device_key`; undefined when unreadable,
+ * so the poll goes without proof and waits for ordinary approval.
+ */
+export function enrollmentKey(home: Home, log: Logger): DeviceKey | undefined {
+  const file = deviceKeyFile(home);
+  try {
+    return DeviceKey.loadOrCreate(file);
+  } catch (err) {
+    log.warn("device key unreadable; enrollment poll goes without proof", { file, err: (err as Error).message });
+    return undefined;
+  }
+}
+
+/**
  * Make sure carrier holds this machine's device key, then return the broker
  * spec that signs every broker request with it — or null (no proofs) while
  * the key is not registered, since a proof carrier cannot match is refused.
@@ -115,6 +130,8 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
   process.on("SIGTERM", () => void stop("SIGTERM"));
   process.on("SIGINT", () => void stop("SIGINT"));
 
+  // Loaded once (null: not tried yet); install writes the key before the enrollment that names it.
+  let pollKey: DeviceKey | undefined | null = null;
   while (!stopping) {
     const creds = home.credentials();
     if (!creds) {
@@ -125,7 +142,8 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         continue;
       }
       home.setStatus({ state: "waiting_for_approval", carrier_url: e.carrier_url, code: e.code, expires_at: e.expires_at, approve_url: e.approve_url });
-      const r = await pollEnrollment(e);
+      if (pollKey === null) pollKey = enrollmentKey(home, log);
+      const r = await pollEnrollment(e, fetch, pollKey);
       if (r.status === "pending" || r.status === "error") {
         if (r.status === "error") log.warn("enrollment poll failed", { error: r.error });
         if (Date.parse(e.expires_at) < Date.now() - 60_000) {

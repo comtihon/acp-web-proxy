@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify, type JsonWebKey } from "node:crypto";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,7 +15,7 @@ import {
   jwkThumbprint,
 } from "../src/broker.js";
 import { normalizeConfig } from "../src/config.js";
-import { registerDeviceKey, RUNNERS_PATH } from "../src/enroll.js";
+import { pollEnrollment, registerDeviceKey, RUNNERS_PATH } from "../src/enroll.js";
 import { silentLogger } from "../src/log.js";
 
 const VERIFIER = resolve(__dirname, "fixtures/carrier_proof.py");
@@ -313,6 +313,53 @@ describe("device key registration", () => {
     const key = DeviceKey.generate();
     expect(await registerDeviceKey((await fakeRunnersApi(404)).api, "t", key)).toEqual({ status: "unsupported" });
     expect(await registerDeviceKey((await fakeRunnersApi(403, { detail: "replacing the device key needs a proof" })).api, "t", key)).toMatchObject({ status: "conflict" });
+  });
+});
+
+describe("enrollment poll proof", () => {
+  async function fakePoll() {
+    const seen: Seen[] = [];
+    const server = http.createServer((req, res) => {
+      seen.push({ method: req.method!, url: req.url!, headers: req.headers, body: "" });
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "pending" }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    closers.push(() => new Promise<void>((r) => server.close(() => r())));
+    const api = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const e = { carrier_url: api, enrollment_id: "enr 1", poll_token: "poll-token-dummy", code: "123456", expires_at: "2030-01-01T00:00:00Z", interval_s: 5, approve_url: null };
+    return { seen, api, e };
+  }
+
+  it("signs the poll with the device key, bound to the poll token and the poll URL", async () => {
+    const key = DeviceKey.generate();
+    const { seen, api, e } = await fakePoll();
+    expect(await pollEnrollment(e, fetch, key)).toEqual({ status: "pending" });
+    const req = seen[0];
+    expect(req.method).toBe("GET");
+    expect(req.headers.authorization).toBe("Bearer poll-token-dummy");
+    const proof = String(req.headers["x-carrier-proof"]);
+    const [h, c, sig] = proof.split(".");
+    const header = b64json(h) as { typ: string; alg: string; jwk: JsonWebKey };
+    expect(header).toEqual({ typ: "carrier-proof+jwt", alg: "ES256", jwk: key.publicJwk });
+    const claims = b64json(c) as { htm: string; htu: string; iat: number; jti: unknown; ath: string };
+    const url = `${api}${RUNNERS_PATH}/enrollments/enr%201/poll`;
+    expect(`${api}${req.url}`).toBe(url);
+    expect(claims).toMatchObject({ htm: "GET", htu: url, ath: createHash("sha256").update("poll-token-dummy").digest("base64url") });
+    expect(typeof claims.jti).toBe("string");
+    expect(Math.abs(claims.iat - Date.now() / 1000)).toBeLessThan(60);
+    const pub = createPublicKey({ key: header.jwk, format: "jwk" });
+    expect(verify("sha256", Buffer.from(`${h}.${c}`), { key: pub, dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url"))).toBe(true);
+    if (python) {
+      const [v] = carrierVerify([{ proof, token: "poll-token-dummy", thumbprints: [key.thumbprint], method: "GET", url }]);
+      expect(v).toEqual({ ok: true, thumbprint: key.thumbprint });
+    }
+  });
+
+  it("polls without a proof when no device key is given", async () => {
+    const { seen, e } = await fakePoll();
+    expect(await pollEnrollment(e)).toEqual({ status: "pending" });
+    expect(seen[0].headers.authorization).toBe("Bearer poll-token-dummy");
+    expect(seen[0].headers["x-carrier-proof"]).toBeUndefined();
   });
 });
 

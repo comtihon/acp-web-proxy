@@ -132,6 +132,11 @@ carrier accepts until it enforces agent identity. Replacing a key that carrier
 already holds needs a proof from the old one: delete the runner and install
 again (`--reenroll`).
 
+The same forwarder serves git: agents on a runner get a credential helper for
+`https://github.com` that fetches a read-only token from carrier when git
+needs one (README, *Read-only git credentials*). The token is minted per
+request against the step's grant and is never written to disk.
+
 ## Control socket
 
 JSON-RPC 2.0, one frame per text message.

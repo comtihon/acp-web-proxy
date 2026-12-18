@@ -19,6 +19,7 @@ import { BUILD } from "./buildinfo.js";
 import { pruneVersions, readVersions, updateSettings, writeVersions } from "./update.js";
 import { DeviceKey, type PublicJwk } from "./broker.js";
 import { resolveSpawn } from "./spawnCommand.js";
+import { gitCredentialHelper } from "./gitCredential.js";
 
 const USAGE = `acp-web-proxy ${VERSION} — serve a local ACP agent over WebSocket
 
@@ -28,6 +29,7 @@ Connect this machine to carrier (installs a background service):
   acp-web-proxy logs [-n 100]
   acp-web-proxy uninstall [--purge]
   acp-web-proxy runner key [--device-key <f>]   print this machine's public device key (JSON)
+  acp-web-proxy git-credential get              git credential helper (set up for agents by the proxy)
   acp-web-proxy version
 
 Serve agents directly:
@@ -377,6 +379,21 @@ function runnerCommand(args: Args): void {
   say(JSON.stringify(runnerKeyInfo(DeviceKey.loadOrCreate(file)), null, 2));
 }
 
+/**
+ * git credential helper (set up for agents by the proxy, see gitCredential.ts):
+ * read-only GitHub credentials from carrier's broker. Never fails git: a
+ * refusal is one line on stderr and no credentials.
+ */
+async function gitCredential(args: Args): Promise<void> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  try {
+    process.stdout.write(await gitCredentialHelper(args._[1], Buffer.concat(chunks).toString("utf8"), process.env));
+  } catch (err) {
+    process.stderr.write(`acp-web-proxy git-credential: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
@@ -403,6 +420,8 @@ async function main() {
       return uninstall(args);
     case "runner":
       return runnerCommand(args);
+    case "git-credential":
+      return gitCredential(args);
     case undefined:
       return serve(args);
     default:

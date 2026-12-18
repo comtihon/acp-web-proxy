@@ -42,6 +42,7 @@ import {
 } from "./workspace.js";
 import type { Logger } from "./log.js";
 import { brokerForwarder } from "./broker.js";
+import { GIT_CREDENTIALS_FILE, gitCredentialEnv, gitCredentialSource, writeGitCredentialSource } from "./gitCredential.js";
 
 export class ReplayGapError extends Error {}
 
@@ -223,10 +224,24 @@ export class Connection {
       const pending = brokerForwarder(this.cfg.broker, this.log);
       if (!pending) return null;
       const params = (await pending).rewriteSessionParams(msg.params);
+      await this.updateGitCredentials(msg.method, params);
       return params ? JSON.stringify({ ...msg, params }) : null;
     } catch (err) {
       this.log.error("broker forwarder unavailable; broker URLs passed through", { connection: this.id, err: String(err) });
       return null;
+    }
+  }
+
+  /** Point the agent's git credential helper at this session's grant (gitCredential.ts), or at nothing. */
+  private async updateGitCredentials(method: string, params: Record<string, unknown> | null): Promise<void> {
+    const source = params ? gitCredentialSource(params) : null;
+    // A session/load that names no grant (a re-attach) keeps the session/new one.
+    if (!source && method === "session/load") return;
+    try {
+      await writeGitCredentialSource(join(this.stateDir, GIT_CREDENTIALS_FILE), source);
+      if (source) this.log.info("git credentials available to the agent", { connection: this.id });
+    } catch (err) {
+      this.log.warn("could not set up git credentials", { connection: this.id, err: (err as Error).message });
     }
   }
 
@@ -362,7 +377,11 @@ export class Connection {
       }
     }
 
-    const env = { ...this.hookEnv, ...callerEnv, ...extraEnv };
+    const env: Record<string, string> = { ...this.hookEnv, ...callerEnv, ...extraEnv };
+    if (this.cfg.broker?.device_key_file || this.cfg.broker?.agent_token_file) {
+      // git asks the proxy for credentials; the file is filled at session/new.
+      Object.assign(env, gitCredentialEnv(join(this.stateDir, GIT_CREDENTIALS_FILE), env));
+    }
     this.log.info("launching agent", { connection: this.id, agent: name, command: command[0] });
     const agent = new AgentProcess({ command, env, cwd });
     this.agent = agent;

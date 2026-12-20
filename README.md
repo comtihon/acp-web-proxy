@@ -192,6 +192,30 @@ The agent inherits the proxy's environment **minus** every `ACP_PROXY_*`
 variable, plus `agents.<name>.env`, `_proxy/launch` `env`, and the prepare
 hook's `env`.
 
+### Workspace clean-up
+
+```yaml
+workspace_autoclean_days: 7   # -1 never (default), 0 when the session ends, N days after it ended
+```
+
+Session directories are the direct children of `workspace_root` (carrier runs
+each step in `<workspace_root>/<run_id>`). One is *live* while an open
+connection uses it as its `session/new` / `session/load` `cwd` (or a path
+below it) or as `config.workspace.dir`; a live directory is never deleted.
+
+- `-1`: nothing is ever deleted, and `_proxy/remove_workspace` is refused
+  (`reason: "disabled"`).
+- `0`: a directory is deleted as soon as the last connection using it ends
+  (a later step of the same run starts in an empty directory, or from its
+  workspace archive).
+- `N > 0`: when a connection ends, the directory's mtime is set to that time;
+  a sweep at startup and every hour deletes directories whose newest mtime
+  (the directory itself and its direct entries) is more than `N` days old.
+
+Names starting with `.` (`.carrier-sync`) and symlinks are left alone; a
+deleted directory's sync record goes with it. Files agents write outside
+`workspace_root` (`/tmp`) are not covered.
+
 ### Dial mode
 
 ```yaml
@@ -209,7 +233,12 @@ commit, hostname, os, arch, tz}`. The client asks for a connection with
 a **data** socket to `<url>/connections/<connection_id>` which behaves exactly
 like a listen-mode `/acp` socket (`url`, if given, must be on the same origin;
 `resume: true` fails for an unknown connection instead of creating one).
-`_proxy/close {connection_id}` ends one. The control socket reconnects with
+`_proxy/close {connection_id}` ends one. `_proxy/remove_workspace {dir}`
+deletes a session directory directly in `workspace_root` once its run ended
+(`{removed: true}`, or `{removed: false, reason: "disabled" | "in use" |
+"absent"}`); it is honoured only when the machine enabled
+[workspace clean-up](#workspace-clean-up), and never for a directory an open
+connection still uses. The control socket reconnects with
 exponential backoff (`reconnect_s` … `reconnect_max_s`, with jitter) and stops
 for good when the client refuses the token (HTTP 401/403, close 4401/4403).
 

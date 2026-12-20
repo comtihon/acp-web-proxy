@@ -1,0 +1,282 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { WebSocket, WebSocketServer } from "ws";
+import { normalizeConfig, type ProxyConfig } from "../src/config.js";
+import { startServer, type ListenHandle } from "../src/server.js";
+import { startDial } from "../src/dial.js";
+import { silentLogger } from "../src/log.js";
+import { DAY_MS, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
+import { syncRecordPath, writeSyncRecord } from "../src/workspace.js";
+
+const FAKE = resolve(__dirname, "fixtures/fake-agent.mjs");
+const TOKEN = "s3cret";
+
+let handles: Array<{ close(): Promise<void> }> = [];
+afterEach(async () => {
+  await Promise.all(handles.map((h) => h.close()));
+  handles = [];
+});
+
+function cfg(over: Record<string, unknown> = {}): ProxyConfig {
+  return normalizeConfig({
+    listen: { host: "127.0.0.1", port: 0, path: "/acp" },
+    tokens: [TOKEN],
+    state_dir: mkdtempSync(join(tmpdir(), "acpwp-")),
+    agents: { fake: { command: [process.execPath, FAKE] } },
+    ...over,
+  });
+}
+
+function newRoot(): string {
+  return mkdtempSync(join(tmpdir(), "acpwp-root-"));
+}
+
+/** A session directory with one file, both last modified `ageDays` ago. */
+function sessionDir(root: string, name: string, ageDays = 0): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "work.txt"), "x");
+  const when = new Date(Date.now() - ageDays * DAY_MS);
+  utimesSync(join(dir, "work.txt"), when, when);
+  utimesSync(dir, when, when);
+  return dir;
+}
+
+function janitor(root: string, days: number, live: string[] = []): WorkspaceJanitor {
+  const j = new WorkspaceJanitor(root, days, () => new Set(live), silentLogger);
+  handles.push({ close: () => j.close() });
+  return j;
+}
+
+async function until(pred: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("timeout");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** A minimal ACP client on a listen-mode server. */
+async function client(port: number) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/acp`, { headers: { authorization: `Bearer ${TOKEN}` } });
+  const frames: Array<{ id?: number; method?: string; result?: unknown; error?: unknown }> = [];
+  ws.on("message", (d: Buffer) => frames.push(JSON.parse(d.toString("utf8")) as (typeof frames)[number]));
+  await new Promise<void>((res, rej) => { ws.once("open", () => res()); ws.once("error", rej); });
+  handles.push({ close: () => { ws.close(); return Promise.resolve(); } });
+  let next = 1;
+  const call = async (method: string, params: unknown = {}) => {
+    const id = next++;
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    await until(() => frames.some((f) => f.id === id && !f.method));
+    return frames.find((f) => f.id === id && !f.method)!;
+  };
+  return { call };
+}
+
+async function serve(c: ProxyConfig): Promise<ListenHandle> {
+  const h = await startServer(c, silentLogger);
+  handles.push(h);
+  return h;
+}
+
+describe("workspace autoclean config", () => {
+  it("defaults to never and accepts -1, 0 and a number of days", () => {
+    expect(cfg().workspace_autoclean_days).toBe(-1);
+    expect(cfg({ workspace_autoclean_days: 0 }).workspace_autoclean_days).toBe(0);
+    expect(cfg({ workspace_autoclean_days: 7 }).workspace_autoclean_days).toBe(7);
+    expect(cfg({ workspace_autoclean_days: -1 }).workspace_autoclean_days).toBe(-1);
+  });
+
+  it("refuses other negative numbers and non-numbers, naming the key", () => {
+    expect(() => cfg({ workspace_autoclean_days: -2 })).toThrow(/workspace_autoclean_days/);
+    expect(() => cfg({ workspace_autoclean_days: "7" })).toThrow(/workspace_autoclean_days/);
+  });
+});
+
+describe("sessionDirName", () => {
+  it("names the direct child of the root a path lies in, and nothing outside or for dot names", () => {
+    const root = resolve(tmpdir(), "ws-root");
+    expect(sessionDirName(root, join(root, "run-1"))).toBe("run-1");
+    expect(sessionDirName(root, join(root, "run-1", "repo", "src"))).toBe("run-1");
+    expect(sessionDirName(root, root)).toBeNull();
+    expect(sessionDirName(root, join(root, "..", "other"))).toBeNull();
+    expect(sessionDirName(root, join(root, ".carrier-sync", "x"))).toBeNull();
+    expect(sessionDirName(root, "relative/run-1")).toBeNull();
+  });
+});
+
+describe("workspace sweep", () => {
+  it("deletes directories whose session ended more than N days ago, and keeps recent, live and dot ones", async () => {
+    const root = newRoot();
+    const old = sessionDir(root, "run-old", 8);
+    const recent = sessionDir(root, "run-recent", 2);
+    const live = sessionDir(root, "run-live", 30);
+    const dot = sessionDir(root, ".carrier-sync", 30);
+    await janitor(root, 7, ["run-live"]).sweep();
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
+    expect(existsSync(live)).toBe(true);
+    expect(existsSync(dot)).toBe(true);
+  });
+
+  it("keeps an old directory when a file in it changed recently", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, "run-1", 10);
+    writeFileSync(join(dir, "fresh.txt"), "new");
+    await janitor(root, 7).sweep();
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it("removes a symlink in the root without touching its target", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 30);
+    const link = join(root, "run-link");
+    symlinkSync(target, link, "junction");
+    await janitor(root, 0).sweep();
+    expect(existsSync(join(target, "work.txt"))).toBe(true);
+  });
+
+  it("deletes nothing with -1, and every directory that is not live with 0", async () => {
+    const root = newRoot();
+    const a = sessionDir(root, "run-a", 400);
+    await janitor(root, -1).sweep();
+    expect(existsSync(a)).toBe(true);
+    const b = sessionDir(root, "run-b");
+    const live = sessionDir(root, "run-live");
+    await janitor(root, 0, ["run-live"]).sweep();
+    expect(existsSync(a)).toBe(false);
+    expect(existsSync(b)).toBe(false);
+    expect(existsSync(live)).toBe(true);
+  });
+
+  it("sweeps at start", async () => {
+    const root = newRoot();
+    const old = sessionDir(root, "run-old", 8);
+    janitor(root, 7).start();
+    await until(() => !existsSync(old));
+  });
+});
+
+describe("workspace removal on request", () => {
+  it("removes a session directory and its sync record", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, "run-1");
+    const ws = { dir, root: resolve(root) };
+    writeSyncRecord(ws, { dir, version: "1", manifest: {} });
+    expect(await janitor(root, 7).remove(dir)).toEqual({ removed: true });
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(syncRecordPath(ws)!)).toBe(false);
+  });
+
+  it("keeps a live directory, reports an absent one, and does nothing when clean-up is off", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, "run-1");
+    expect(await janitor(root, 7, ["run-1"]).remove(dir)).toEqual({ removed: false, reason: "in use" });
+    expect(await janitor(root, -1).remove(dir)).toEqual({ removed: false, reason: "disabled" });
+    expect(existsSync(dir)).toBe(true);
+    expect(await janitor(root, 7).remove(join(root, "run-2"))).toEqual({ removed: false, reason: "absent" });
+  });
+
+  it("refuses the root, paths outside it, nested paths and dot names", async () => {
+    const root = newRoot();
+    const j = janitor(root, 0);
+    await expect(j.remove(root)).rejects.toThrow(/directly inside/);
+    await expect(j.remove(join(root, "..", "elsewhere"))).rejects.toThrow(/directly inside/);
+    await expect(j.remove(join(root, "run-1", "repo"))).rejects.toThrow(/directly inside/);
+    await expect(j.remove(join(root, ".carrier-sync"))).rejects.toThrow(/directly inside/);
+    await expect(j.remove("run-1")).rejects.toThrow(/absolute/);
+  });
+});
+
+describe("workspace clean-up when a session ends", () => {
+  it("with 0 deletes the session directory once the connection ends", async () => {
+    const root = newRoot();
+    const dir = join(root, "run-1");
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 0 }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    await c.call("session/new", { cwd: dir, mcpServers: [] });
+    expect(existsSync(dir)).toBe(true);
+    expect(h.registry.liveWorkspaceDirs()).toEqual(new Set(["run-1"]));
+    await h.registry.janitor!.sweep();
+    expect(existsSync(dir)).toBe(true);
+    await c.call("_proxy/shutdown");
+    await until(() => !existsSync(dir));
+  });
+
+  it("with N days records the end of the session as the directory's mtime", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, "run-1", 30);
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    await c.call("session/new", { cwd: join(dir, "repo"), mcpServers: [] });
+    await c.call("_proxy/shutdown");
+    await until(() => Date.now() - statSync(dir).mtimeMs < DAY_MS);
+    await h.registry.janitor!.sweep();
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it("leaves directories alone with the default -1", async () => {
+    const root = newRoot();
+    const dir = join(root, "run-1");
+    const h = await serve(cfg({ workspace_root: root }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    await c.call("session/new", { cwd: dir, mcpServers: [] });
+    await c.call("_proxy/shutdown");
+    await until(() => h.registry.connections.size === 0);
+    await h.registry.janitor!.sweep();
+    expect(existsSync(dir)).toBe(true);
+  });
+});
+
+describe("_proxy/remove_workspace (dial mode)", () => {
+  async function carrier(root: string, days: number) {
+    const wss = new WebSocketServer({ port: 0 });
+    handles.push({ close: () => new Promise<void>((r) => { for (const c of wss.clients) c.terminate(); wss.close(() => r()); }) });
+    const port = (wss.address() as { port: number }).port;
+    const replies: Array<{ id: number; result?: unknown; error?: { message: string } }> = [];
+    const control = new Promise<WebSocket>((ready) => {
+      wss.on("connection", (ws) => {
+        ws.on("message", (d: Buffer) => {
+          const msg = JSON.parse(d.toString("utf8")) as { id?: number | string; method?: string; result?: unknown; error?: { message: string } };
+          if (msg.method === "_proxy/register") ready(ws);
+          else if (typeof msg.id === "number") replies.push(msg as (typeof replies)[number]);
+        });
+      });
+    });
+    const c = cfg({
+      listen: null, tokens: [], workspace_root: root, workspace_autoclean_days: days,
+      dial: { url: `ws://127.0.0.1:${port}/runners/connect`, token: "dial-token", runner_id: "laptop" },
+    });
+    handles.push(startDial(c, silentLogger));
+    const ws = await control;
+    return async (id: number, params: unknown) => {
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id, method: "_proxy/remove_workspace", params }));
+      await until(() => replies.some((r) => r.id === id));
+      return replies.find((r) => r.id === id)!;
+    };
+  }
+
+  it("removes a finished run's directory and refuses a path outside the workspace", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, "run-1");
+    const request = await carrier(root, 7);
+    expect((await request(1, { dir })).result).toEqual({ removed: true });
+    expect(existsSync(dir)).toBe(false);
+    const outside = await request(2, { dir: join(root, "..") });
+    expect(outside.error?.message).toMatch(/remove_workspace: dir must be a directory directly inside/);
+    expect((await request(3, {})).error?.message).toMatch(/dir must be a string/);
+  });
+
+  it("keeps everything when the machine did not enable clean-up", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, "run-1");
+    const request = await carrier(root, -1);
+    expect((await request(1, { dir })).result).toEqual({ removed: false, reason: "disabled" });
+    expect(existsSync(dir)).toBe(true);
+  });
+});

@@ -42,6 +42,7 @@ import {
 } from "./workspace.js";
 import type { Logger } from "./log.js";
 import { brokerForwarder } from "./broker.js";
+import { sessionDirName } from "./janitor.js";
 import { GIT_CREDENTIALS_FILE, gitCredentialEnv, gitCredentialSource, writeGitCredentialSource } from "./gitCredential.js";
 
 export class ReplayGapError extends Error {}
@@ -81,6 +82,8 @@ export class Connection {
   /** The workspace as last synced with the archive; a turn's changes are counted against it. */
   private baseline: Manifest = {};
   onClose: (() => void) | null = null;
+  /** Session directories (direct children of `workspace_root`) this connection works in. */
+  private sessionDirs = new Set<string>();
 
   constructor(
     private cfg: ProxyConfig,
@@ -94,6 +97,17 @@ export class Connection {
   /** Client requests (prompt turns among them) the agent has not answered yet. */
   get inFlight(): number {
     return this.pending.size;
+  }
+
+  /** Names of the session directories under `workspace_root` this connection uses. */
+  get workspaceDirs(): ReadonlySet<string> {
+    return this.sessionDirs;
+  }
+
+  /** Mark `dir` as in use while this connection lives, so clean-up leaves it alone. */
+  private useDir(dir: string): void {
+    const name = this.cfg.workspace_root ? sessionDirName(this.cfg.workspace_root, dir) : null;
+    if (name) this.sessionDirs.add(name);
   }
 
   get attached(): boolean {
@@ -253,6 +267,7 @@ export class Connection {
     if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
     const rel = relative(resolve(root), resolve(cwd));
     if (rel.startsWith("..") || isAbsolute(rel)) return;
+    this.useDir(cwd);
     try {
       mkdirSync(cwd, { recursive: true });
     } catch (err) {
@@ -349,6 +364,7 @@ export class Connection {
     const ws = parseWorkspaceSync((launchConfig as Record<string, unknown>).workspace, this.cfg.workspace_root);
     if (typeof ws === "string") return ws;
     if (ws) {
+      this.useDir(ws.dir);
       try {
         this.restored = await restoreWorkspace(ws, this.stateDir);
       } catch (e) {

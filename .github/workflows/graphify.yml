@@ -5,7 +5,7 @@
 # graphify-out/ (graph.json, GRAPH_REPORT.md, manifest + AST cache for incremental
 # updates, ARTIFACT.json). <version> is the repo version at the built commit.
 #
-#   push to staging          kind "append": restore the newest staging graph (clean or
+# push to main             kind "append": restore the newest staging graph (clean or
 #                            append), update it incrementally with tree-sitter AST only
 #                            (no LLM, no API key), upload. First run: AST-only build.
 #   workflow_dispatch        mode "append" as above, or mode "clean": full from-scratch
@@ -20,9 +20,11 @@ name: graphify
 
 on:
   push:
-    branches: [staging]
+    branches: [main]
   pull_request:
-    paths: [.github/workflows/graphify.yml]
+    paths:
+      - .github/workflows/graphify.yml
+      - .github/workflows/graphify-clean.yml
   workflow_dispatch:
     inputs:
       mode:
@@ -42,24 +44,25 @@ permissions:
 
 concurrency:
   # Appends build on each other: queue them instead of cancelling.
-  group: graphify-${{ github.ref }}
+  # Include the mode so a queued clean is not silently cancelled by a push-append.
+  group: graphify-${{ inputs.mode || 'append' }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   GRAPHIFY_VERSION: "0.9.132"
   GRAPHIFY_QUERY_LOG_DISABLE: "1"
-  GRAPH_BRANCH: staging
+  GRAPH_BRANCH: main
 
 jobs:
   graph:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
 
       - name: Resolve mode, version and artifact name
         id: meta
@@ -69,6 +72,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           mode="${INPUT_MODE:-append}"
+          if [[ "$mode" != "append" && "$mode" != "clean" ]]; then
+            echo "::error::mode must be 'append' or 'clean', got '$mode'"
+            exit 1
+          fi
           version="$(python3 - <<'PY'
           import json, pathlib, re, tomllib
 
@@ -273,7 +280,7 @@ jobs:
           echo "path=$RUNNER_TEMP/$NAME.tar.gz" >> "$GITHUB_OUTPUT"
           ls -la "$RUNNER_TEMP/$NAME.tar.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.unchanged.outputs.skip != 'true'
         with:
           name: ${{ steps.meta.outputs.name }}

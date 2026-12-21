@@ -12,9 +12,11 @@
  *
  *   -1   never delete (the default);
  *    0   delete a directory as soon as the last connection using it ends;
- *   N>0  delete a directory once its session ended — or it was last
- *        modified — more than N days ago. The end of a session is recorded
- *        as the directory's mtime, so it survives a restart of the proxy.
+ *   N>0  delete a directory once its activity marker is older than N days.
+ *        Activity is recorded in `<workspace_root>/.acp-janitor/<name>` on
+ *        session start, session end, and each hourly sweep (for live dirs).
+ *        Directories with no marker (created before this feature) get one on
+ *        the first sweep; the N-day clock starts from then.
  *
  * Sweeps run at startup and every hour; a directory that is live is never
  * deleted. Carrier may also remove a directory explicitly when its run
@@ -23,22 +25,30 @@
  * decides whether anything under `workspace_root` is ever deleted.
  */
 
-import { lstat, readdir, rm, utimes } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { lstat, mkdir, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Logger } from "./log.js";
 import { SYNC_DIR, syncRecordPath } from "./workspace.js";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+/**
+ * Dot-prefixed directory inside `workspace_root` where activity markers are
+ * kept.  One file per session dir, its mtime = time of last recorded activity.
+ */
+export const MARKER_DIR = ".acp-janitor";
 
 /** The direct child of `root` that `path` is or lies in; null outside `root`, for `root` itself and for dot names. */
 export function sessionDirName(root: string, path: string): string | null {
   if (!isAbsolute(path)) return null;
   const rel = relative(resolve(root), resolve(path));
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+  // Reject empty (root itself), parent traversal, and absolute results.
+  if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return null;
   const first = rel.split(/[\\/]/)[0];
   if (!first || first.startsWith(".")) return null;
-  return first;
+  // On Windows the filesystem is case-insensitive; normalise to lower-case so
+  // names from readdir (which preserves case) and from session params match.
+  return process.platform === "win32" ? first.toLowerCase() : first;
 }
 
 export type RemoveResult = { removed: true } | { removed: false; reason: "disabled" | "in use" | "absent" };
@@ -90,13 +100,19 @@ export class WorkspaceJanitor {
         await this.removeName(name, "session ended");
         continue;
       }
-      const when = new Date(this.now());
-      try {
-        await utimes(join(this.root, name), when, when);
-      } catch {
-        /* gone already */
-      }
+      // Record the end of the session in the activity marker; sweep uses its
+      // mtime as the directory's age rather than the directory's own mtime.
+      await this.touchMarker(name);
     }
+  }
+
+  /**
+   * Mark `name` as active right now (called when a connection starts or is
+   * actively using the directory). Best-effort — errors are silently ignored.
+   */
+  async markLive(name: string): Promise<void> {
+    if (!this.enabled) return;
+    await this.touchMarker(name);
   }
 
   /** Delete every session directory that is not live and whose time is up; one sweep at a time. */
@@ -117,42 +133,47 @@ export class WorkspaceJanitor {
     } catch {
       return; // no workspace yet
     }
+
+    // Clean up stale tombstones left by a previous process that crashed mid-removal.
+    for (const e of entries) {
+      if (e.isDirectory() && e.name.startsWith(".trash-")) {
+        await rm(join(this.root, e.name), { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    const live = this.live();
     const maxAge = this.days * DAY_MS;
+
     for (const e of entries) {
       if (!e.isDirectory() || e.name.startsWith(".")) continue;
-      if (this.live().has(e.name)) continue;
-      if (this.days > 0) {
-        const modified = await this.lastModified(join(this.root, e.name));
-        if (modified === null || this.now() - modified <= maxAge) continue;
-      }
-      // Checked again right before deleting: a session may have started meanwhile.
-      if (this.live().has(e.name)) continue;
-      await this.removeName(e.name, this.days === 0 ? "no session" : `older than ${this.days} days`);
-    }
-  }
+      const name = this.caseFold(e.name);
 
-  /** The newest mtime of the directory and its direct entries (not followed); null when it is gone. */
-  private async lastModified(dir: string): Promise<number | null> {
-    let newest: number;
-    try {
-      newest = (await lstat(dir)).mtimeMs;
-    } catch {
-      return null;
-    }
-    let names: string[];
-    try {
-      names = await readdir(dir);
-    } catch {
-      return newest;
-    }
-    for (const name of names) {
-      try {
-        newest = Math.max(newest, (await lstat(join(dir, name))).mtimeMs);
-      } catch {
-        /* removed while we looked */
+      if (live.has(name)) {
+        // Refresh the activity marker so live directories never age out.
+        await this.touchMarker(name);
+        continue;
       }
+
+      if (this.days === 0) {
+        await this.removeName(e.name, "no session");
+        continue;
+      }
+
+      // N > 0: age is the time since the last activity marker.
+      // If no marker exists yet, record this sweep as the first observation
+      // and defer deletion until the dir has been quiet for a full N days.
+      let markerMtime: number;
+      try {
+        markerMtime = (await lstat(this.markerFile(name))).mtimeMs;
+      } catch {
+        await this.touchMarker(name);
+        continue; // will be eligible after N more days of inactivity
+      }
+
+      if (this.now() - markerMtime <= maxAge) continue;
+
+      await this.removeName(e.name, `older than ${this.days} days`);
     }
-    return newest;
   }
 
   /**
@@ -162,7 +183,8 @@ export class WorkspaceJanitor {
   async remove(dir: string): Promise<RemoveResult> {
     if (typeof dir !== "string" || !isAbsolute(dir)) throw new Error("dir must be an absolute path");
     const name = sessionDirName(this.root, dir);
-    if (!name || resolve(this.root, name) !== resolve(dir)) {
+    // Case-insensitive comparison on win32 (sessionDirName returns lowercase there).
+    if (!name || this.caseFold(resolve(this.root, name)) !== this.caseFold(resolve(dir))) {
       throw new Error(`dir must be a directory directly inside ${this.root} (not a dot name)`);
     }
     // The machine's owner opts in with workspace_autoclean_days; -1 keeps everything.
@@ -174,21 +196,66 @@ export class WorkspaceJanitor {
       await this.removeSyncRecord(name);
       return { removed: false, reason: "absent" };
     }
-    await this.removeName(name, "requested");
-    return { removed: true };
+    const removed = await this.removeName(name, "requested");
+    // removeName returns false when a race made the dir live after our check.
+    return removed ? { removed: true } : { removed: false, reason: "in use" };
   }
 
-  private async removeName(name: string, reason: string): Promise<void> {
-    const dir = join(this.root, name);
+  /** Normalise a name for case-insensitive comparison on win32. */
+  private caseFold(s: string): string {
+    return process.platform === "win32" ? s.toLowerCase() : s;
+  }
+
+  private markerFile(name: string): string {
+    return join(this.root, MARKER_DIR, name);
+  }
+
+  private async touchMarker(name: string): Promise<void> {
+    const markerDir = join(this.root, MARKER_DIR);
+    const file = join(markerDir, name);
     try {
-      // rm does not follow a symlink: a link is removed, never its target.
-      await rm(dir, { recursive: true, force: true });
+      await mkdir(markerDir, { recursive: true });
+      await writeFile(file, "");
+      const when = new Date(this.now());
+      await utimes(file, when, when);
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /**
+   * Remove one session directory by name; returns true when it was actually
+   * deleted.  Uses an atomic rename-to-tombstone plus a liveness recheck to
+   * close the TOCTOU window between the caller's liveness snapshot and the
+   * actual removal: a new connection that added the dir to its sessionDirs
+   * after that snapshot will be seen here, and the directory is restored.
+   */
+  private async removeName(name: string, reason: string): Promise<boolean> {
+    const dir = join(this.root, name);
+    // Dot-prefixed tombstone: a concurrent sweep's readdir skips it.
+    const tombstone = join(this.root, `.trash-${name}-${this.now()}`);
+    try {
+      await rename(dir, tombstone);
+    } catch {
+      return false; // gone already or inaccessible
+    }
+    // Recheck liveness after the rename: a connection may have added the dir
+    // to its sessionDirs after the caller's initial liveness snapshot.
+    if (this.live().has(this.caseFold(name))) {
+      await rename(tombstone, dir).catch(() => {});
+      return false;
+    }
+    try {
+      await rm(tombstone, { recursive: true, force: true });
       this.log.info("workspace removed", { dir, reason });
     } catch (err) {
       this.log.warn("could not remove workspace", { dir, reason, err: String(err) });
-      return;
+      await rename(tombstone, dir).catch(() => {});
+      return false;
     }
     await this.removeSyncRecord(name);
+    await rm(this.markerFile(this.caseFold(name)), { force: true }).catch(() => {});
+    return true;
   }
 
   private async removeSyncRecord(name: string): Promise<void> {

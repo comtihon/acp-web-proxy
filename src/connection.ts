@@ -24,7 +24,7 @@
  */
 
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentSpec, ProxyConfig } from "./config.js";
 import { AgentProcess } from "./agentProcess.js";
@@ -42,7 +42,7 @@ import {
 } from "./workspace.js";
 import type { Logger } from "./log.js";
 import { brokerForwarder } from "./broker.js";
-import { sessionDirName } from "./janitor.js";
+import { sessionDirName, type WorkspaceJanitor } from "./janitor.js";
 import { GIT_CREDENTIALS_FILE, gitCredentialEnv, gitCredentialSource, writeGitCredentialSource } from "./gitCredential.js";
 
 export class ReplayGapError extends Error {}
@@ -75,6 +75,8 @@ export class Connection {
   private pending = new Map<string, string>();
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Set to true only after onClose completes, so liveWorkspaceDirs keeps the dir live during shutdown hooks. */
+  private released = false;
   private stateDir: string;
   private hookEnv: Record<string, string> = {};
   private workspace: WorkspaceSync | null = null;
@@ -89,6 +91,7 @@ export class Connection {
     private cfg: ProxyConfig,
     private log: Logger,
     id?: string,
+    private janitor?: WorkspaceJanitor | null,
   ) {
     this.id = id ?? randomUUID();
     this.stateDir = join(cfg.state_dir, this.id);
@@ -107,7 +110,11 @@ export class Connection {
   /** Mark `dir` as in use while this connection lives, so clean-up leaves it alone. */
   private useDir(dir: string): void {
     const name = this.cfg.workspace_root ? sessionDirName(this.cfg.workspace_root, dir) : null;
-    if (name) this.sessionDirs.add(name);
+    if (name) {
+      this.sessionDirs.add(name);
+      // Touch the activity marker before mkdir so the janitor's rename-recheck sees us.
+      if (this.janitor) void this.janitor.markLive(name).catch(() => {});
+    }
   }
 
   get attached(): boolean {
@@ -266,7 +273,7 @@ export class Connection {
     const cwd = (msg.params as { cwd?: unknown } | undefined)?.cwd;
     if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
     const rel = relative(resolve(root), resolve(cwd));
-    if (rel.startsWith("..") || isAbsolute(rel)) return;
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return;
     this.useDir(cwd);
     try {
       mkdirSync(cwd, { recursive: true });
@@ -496,11 +503,19 @@ export class Connection {
     } catch {
       /* best effort */
     }
+    // Mark released before onClose so liveWorkspaceDirs no longer includes this
+    // connection's dirs, allowing sessionEnded (called from onClose) to delete them.
+    this.released = true;
     this.onClose?.();
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /** True after all shutdown work is done and onClose has been notified. */
+  get isReleased(): boolean {
+    return this.released;
   }
 }
 

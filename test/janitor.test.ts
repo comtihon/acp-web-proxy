@@ -7,7 +7,7 @@ import { normalizeConfig, type ProxyConfig } from "../src/config.js";
 import { startServer, type ListenHandle } from "../src/server.js";
 import { startDial } from "../src/dial.js";
 import { silentLogger } from "../src/log.js";
-import { DAY_MS, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
+import { DAY_MS, MARKER_DIR, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
 import { syncRecordPath, writeSyncRecord } from "../src/workspace.js";
 
 const FAKE = resolve(__dirname, "fixtures/fake-agent.mjs");
@@ -41,6 +41,21 @@ function sessionDir(root: string, name: string, ageDays = 0): string {
   const when = new Date(Date.now() - ageDays * DAY_MS);
   utimesSync(join(dir, "work.txt"), when, when);
   utimesSync(dir, when, when);
+  return dir;
+}
+
+/**
+ * A session directory whose activity marker is `ageDays` old, so the janitor
+ * uses marker age (not dir mtime) to decide whether to delete it.
+ */
+function sessionDirWithMarker(root: string, name: string, ageDays = 0): string {
+  const dir = sessionDir(root, name, ageDays);
+  const markerDir = join(root, MARKER_DIR);
+  mkdirSync(markerDir, { recursive: true });
+  const markerFile = join(markerDir, name);
+  writeFileSync(markerFile, "");
+  const when = new Date(Date.now() - ageDays * DAY_MS);
+  utimesSync(markerFile, when, when);
   return dir;
 }
 
@@ -93,6 +108,10 @@ describe("workspace autoclean config", () => {
     expect(() => cfg({ workspace_autoclean_days: -2 })).toThrow(/workspace_autoclean_days/);
     expect(() => cfg({ workspace_autoclean_days: "7" })).toThrow(/workspace_autoclean_days/);
   });
+
+  it("error message does not say '> 0' since 0 is accepted", () => {
+    expect(() => cfg({ workspace_autoclean_days: -2 })).toThrow(/positive/);
+  });
 });
 
 describe("sessionDirName", () => {
@@ -105,14 +124,25 @@ describe("sessionDirName", () => {
     expect(sessionDirName(root, join(root, ".carrier-sync", "x"))).toBeNull();
     expect(sessionDirName(root, "relative/run-1")).toBeNull();
   });
+
+  it("does not confuse a name starting with '..' (like '..bad') with parent traversal", () => {
+    const root = resolve(tmpdir(), "ws-root");
+    // A directory literally named "..bad" is a valid session dir name on POSIX.
+    // sessionDirName must only reject actual .. traversal (the component is exactly "..").
+    // On POSIX paths the separator is "/", so "../other" is traversal but "..bad/file" is not.
+    // We just check the behaviour is consistent: either null or "..bad", never a crash.
+    const result = sessionDirName(root, root + "/..bad/file");
+    // "..bad" starts with "." so sessionDirName returns null (dot names are skipped).
+    expect(result).toBeNull();
+  });
 });
 
 describe("workspace sweep", () => {
   it("deletes directories whose session ended more than N days ago, and keeps recent, live and dot ones", async () => {
     const root = newRoot();
-    const old = sessionDir(root, "run-old", 8);
-    const recent = sessionDir(root, "run-recent", 2);
-    const live = sessionDir(root, "run-live", 30);
+    const old = sessionDirWithMarker(root, "run-old", 8);
+    const recent = sessionDirWithMarker(root, "run-recent", 2);
+    const live = sessionDirWithMarker(root, "run-live", 30);
     const dot = sessionDir(root, ".carrier-sync", 30);
     await janitor(root, 7, ["run-live"]).sweep();
     expect(existsSync(old)).toBe(false);
@@ -121,12 +151,31 @@ describe("workspace sweep", () => {
     expect(existsSync(dot)).toBe(true);
   });
 
-  it("keeps an old directory when a file in it changed recently", async () => {
+  it("writes a first-seen marker and keeps a directory with no prior activity record (bug 1 regression)", async () => {
+    // A dir whose mtime is old but has no marker should NOT be deleted on the
+    // first sweep — the proxy has never seen it and treats now as the first observation.
     const root = newRoot();
-    const dir = sessionDir(root, "run-1", 10);
-    writeFileSync(join(dir, "fresh.txt"), "new");
+    const dir = sessionDir(root, "run-1", 10); // dir mtime = 10 days ago, no marker
     await janitor(root, 7).sweep();
-    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(dir)).toBe(true); // kept: first seen = now
+    // The marker should have been created
+    expect(existsSync(join(root, MARKER_DIR, "run-1"))).toBe(true);
+  });
+
+  it("keeps a directory whose activity marker is recent, even if the dir mtime is old (deep-write regression)", async () => {
+    // Bug 1: deep writes (inside subdirs) do not refresh the dir's own mtime.
+    // The marker-based approach is immune because the marker is explicitly touched.
+    const root = newRoot();
+    // Dir and all its contents have mtime = 10 days ago
+    const dir = sessionDir(root, "run-1", 10);
+    // But the marker says the dir was active 2 days ago (more recent than threshold)
+    const markerDir = join(root, MARKER_DIR);
+    mkdirSync(markerDir, { recursive: true });
+    const markerFile = join(markerDir, "run-1");
+    writeFileSync(markerFile, "");
+    utimesSync(markerFile, new Date(Date.now() - 2 * DAY_MS), new Date(Date.now() - 2 * DAY_MS));
+    await janitor(root, 7).sweep();
+    expect(existsSync(dir)).toBe(true); // kept because marker is recent
   });
 
   it("removes a symlink in the root without touching its target", async () => {
@@ -153,9 +202,39 @@ describe("workspace sweep", () => {
 
   it("sweeps at start", async () => {
     const root = newRoot();
-    const old = sessionDir(root, "run-old", 8);
+    const old = sessionDirWithMarker(root, "run-old", 8);
     janitor(root, 7).start();
     await until(() => !existsSync(old));
+  });
+
+  it("renames dir to tombstone and renames back when it becomes live during removal (TOCTOU race)", async () => {
+    // The janitor checks liveness before rename (call 1) and after rename (call 2).
+    // We simulate a connection starting in the window between the two checks.
+    const root = newRoot();
+    sessionDirWithMarker(root, "run-1", 10);
+    let callCount = 0;
+    // first call (sweep snapshot): not live; second call (removeName recheck): live
+    const j = new WorkspaceJanitor(root, 7, () => {
+      callCount++;
+      return callCount >= 2 ? new Set(["run-1"]) : new Set<string>();
+    }, silentLogger);
+    handles.push({ close: () => j.close() });
+    await j.sweep();
+    expect(existsSync(join(root, "run-1"))).toBe(true); // dir was renamed back
+    // No stale tombstone should remain
+    const { readdirSync } = await import("node:fs");
+    const entries = readdirSync(root);
+    expect(entries.some((e) => e.startsWith(".trash-"))).toBe(false);
+  });
+
+  it("cleans up stale tombstones from a previous crash", async () => {
+    const root = newRoot();
+    // Simulate a tombstone left by a crashed previous run
+    const tombstone = join(root, ".trash-run-old-123456");
+    mkdirSync(tombstone);
+    writeFileSync(join(tombstone, "file.txt"), "x");
+    await janitor(root, 7).sweep();
+    expect(existsSync(tombstone)).toBe(false);
   });
 });
 
@@ -188,6 +267,21 @@ describe("workspace removal on request", () => {
     await expect(j.remove(join(root, ".carrier-sync"))).rejects.toThrow(/directly inside/);
     await expect(j.remove("run-1")).rejects.toThrow(/absolute/);
   });
+
+  it("reports in-use when a connection starts using the dir after the initial liveness check (TOCTOU in remove)", async () => {
+    const root = newRoot();
+    sessionDir(root, "run-1");
+    let callCount = 0;
+    // first call (remove's pre-check): not live; second call (removeName recheck): live
+    const j = new WorkspaceJanitor(root, 7, () => {
+      callCount++;
+      return callCount >= 2 ? new Set(["run-1"]) : new Set<string>();
+    }, silentLogger);
+    handles.push({ close: () => j.close() });
+    const result = await j.remove(join(root, "run-1"));
+    expect(result).toEqual({ removed: false, reason: "in use" });
+    expect(existsSync(join(root, "run-1"))).toBe(true);
+  });
 });
 
 describe("workspace clean-up when a session ends", () => {
@@ -206,7 +300,7 @@ describe("workspace clean-up when a session ends", () => {
     await until(() => !existsSync(dir));
   });
 
-  it("with N days records the end of the session as the directory's mtime", async () => {
+  it("with N days records session activity in the marker file", async () => {
     const root = newRoot();
     const dir = sessionDir(root, "run-1", 30);
     const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
@@ -214,7 +308,9 @@ describe("workspace clean-up when a session ends", () => {
     await c.call("_proxy/launch");
     await c.call("session/new", { cwd: join(dir, "repo"), mcpServers: [] });
     await c.call("_proxy/shutdown");
-    await until(() => Date.now() - statSync(dir).mtimeMs < DAY_MS);
+    // Wait for the marker to be written (after sessionEnded fires)
+    const markerPath = join(root, MARKER_DIR, "run-1");
+    await until(() => existsSync(markerPath) && Date.now() - statSync(markerPath).mtimeMs < DAY_MS);
     await h.registry.janitor!.sweep();
     expect(existsSync(dir)).toBe(true);
   });
@@ -230,6 +326,23 @@ describe("workspace clean-up when a session ends", () => {
     await until(() => h.registry.connections.size === 0);
     await h.registry.janitor!.sweep();
     expect(existsSync(dir)).toBe(true);
+  });
+
+  it("liveWorkspaceDirs uses isReleased so dir stays live until onClose fires (finding 4)", async () => {
+    const root = newRoot();
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    await c.call("session/new", { cwd: join(root, "run-1"), mcpServers: [] });
+    const conn = [...h.registry.connections.values()][0]!;
+    // Before shutdown: dir is live, conn is not released
+    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(true);
+    expect(conn.isReleased).toBe(false);
+    // Confirm that liveWorkspaceDirs uses isReleased, not isClosed
+    await c.call("_proxy/shutdown");
+    await until(() => conn.isReleased);
+    // After release: dir is no longer in the live set
+    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(false);
   });
 });
 

@@ -240,7 +240,7 @@ function brokerSpec(v: unknown): BrokerSpec | null {
 function autocleanDays(v: unknown): number {
   if (v === undefined || v === null) return DEFAULTS.workspace_autoclean_days;
   if (typeof v !== "number" || !Number.isFinite(v) || (v < 0 && v !== -1)) {
-    throw new Error("config: workspace_autoclean_days must be -1 (never), 0 (when the session ends) or a number of days > 0");
+    throw new Error("config: workspace_autoclean_days must be -1 (never), 0 (when the session ends), or a positive number of days");
   }
   return v;
 }

@@ -48,10 +48,13 @@ export class ConnectionRegistry {
     this.janitor = cfg.workspace_root
       ? new WorkspaceJanitor(cfg.workspace_root, cfg.workspace_autoclean_days, () => this.liveWorkspaceDirs(), log)
       : null;
+    if (cfg.workspace_autoclean_days >= 0 && !cfg.workspace_root) {
+      log.warn("workspace_autoclean_days is set but workspace_root is not configured; autoclean has no effect");
+    }
   }
 
   open(id?: string): Connection {
-    const conn = new Connection(this.cfg, this.log, id);
+    const conn = new Connection(this.cfg, this.log, id, this.janitor);
     this.connections.set(conn.id, conn);
     conn.onClose = () => {
       this.connections.delete(conn.id);
@@ -67,7 +70,9 @@ export class ConnectionRegistry {
   /** Session directories some open connection works in. */
   liveWorkspaceDirs(): Set<string> {
     const live = new Set<string>();
-    for (const c of this.connections.values()) if (!c.isClosed) for (const d of c.workspaceDirs) live.add(d);
+    // Use isReleased (not isClosed) so dirs remain live during shutdown hooks,
+    // preventing the janitor from deleting them between closed=true and onClose.
+    for (const c of this.connections.values()) if (!c.isReleased) for (const d of c.workspaceDirs) live.add(d);
     return live;
   }
 

@@ -205,12 +205,19 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
 
 - `-1`: nothing is ever deleted, and `_proxy/remove_workspace` is refused
   (`reason: "disabled"`).
-- `0`: a directory is deleted as soon as the last connection using it ends
-  (a later step of the same run starts in an empty directory, or from its
-  workspace archive).
-- `N > 0`: when a connection ends, the directory's mtime is set to that time;
-  a sweep at startup and every hour deletes directories whose newest mtime
-  (the directory itself and its direct entries) is more than `N` days old.
+- `0`: a directory is deleted as soon as the last connection using it ends.
+  **Warning**: if the same directory is reused across multiple connections —
+  for example, carrier reconnects after a network drop or resumes a run across
+  `waiting_quota` pauses — `0` deletes the directory after the first connection
+  ends, before the next one starts. Use `N > 0` whenever a directory may be
+  shared across connections.
+- `N > 0`: session activity is tracked in a sidecar marker
+  (`<workspace_root>/.acp-janitor/<name>`), written on session start, session
+  end, and each hourly sweep for live directories. A directory is deleted once
+  its marker is older than `N` days. Directories with no marker (created before
+  this feature was enabled) get one on the first sweep; the N-day clock starts
+  from then, so no directory is deleted before the proxy has observed it for at
+  least `N` days.
 
 Names starting with `.` (`.carrier-sync`) and symlinks are left alone; a
 deleted directory's sync record goes with it. Files agents write outside

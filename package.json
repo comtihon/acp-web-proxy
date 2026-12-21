@@ -23,6 +23,7 @@
     "build": "tsc -p tsconfig.json && node scripts/stamp.mjs",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "posttest:coverage": "node tests/check-coverage.mjs",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
     "smoke": "node test/smoke.mjs",
@@ -36,13 +37,13 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^22.20.8",
+    "@types/node": "^20.17.0",
     "@types/ws": "^8.5.13",
-    "@vitest/coverage-v8": "^5.1.2",
+    "@vitest/coverage-v8": "4.1.12",
     "eslint": "^10.17.0",
     "globals": "^17.15.0",
     "typescript": "^5.6.3",
     "typescript-eslint": "^8.76.0",
-    "vitest": "^5.1.2"
+    "vitest": "4.1.12"
   }
 }

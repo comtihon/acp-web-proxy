@@ -4,7 +4,7 @@ export default defineConfig({
   test: {
     // Search only the test directory so nested worktree copies stay out.
     dir: "test",
-    // `npm run test:coverage` (CI full tier). Report only, no threshold yet.
+    // The full CI tier checks the file list in the JSON coverage summary.
     coverage: {
       provider: "v8",
       // Include files the tests never load as well as those they exercise.

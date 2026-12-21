@@ -120,10 +120,18 @@ export function pathKey(p: string, platform: NodeJS.Platform = process.platform)
 }
 
 /**
- * Why `dir` (inside `root`) must not be used as a session directory, or null.
- * Refuses a symlinked session directory (or workspace dir) and any path whose
- * deepest existing ancestor resolves outside the real `root`, so a link planted
- * in the root can never redirect a launch, a mkdir or an upload elsewhere.
+ * Why `dir` (inside `root`) must not be used as a workspace directory, or null.
+ * Every existing component from the root down to `dir` is lstat'ed and a symlink
+ * (also a dangling one) is refused; the deepest existing ancestor must also
+ * resolve inside the real `root`. A component that does not exist yet is fine:
+ * mkdir creates it as a real directory.
+ *
+ * Limit (TOCTOU): this is a check, not a lock. A process that can write inside
+ * the session's own directory (its agent) can swap a component below it for a
+ * link between the check and a later mkdir/restore/upload. Components directly
+ * under the root cannot be swapped by one session's agent (it only writes in its
+ * own dir; sessions nested in another live session's dir are refused by
+ * Connection), which is why that is the boundary that matters.
  */
 export function unsafeWorkspacePath(root: string, dir: string): string | null {
   const absRoot = resolve(root);
@@ -136,15 +144,18 @@ export function unsafeWorkspacePath(root: string, dir: string): string | null {
   } catch {
     return null; // no root yet: nothing can be linked; mkdir creates it
   }
-  const isLink = (p: string) => {
+  let cur = absRoot;
+  for (const part of rel.split(/[\\/]/)) {
+    cur = join(cur, part);
+    let st;
     try {
-      return lstatSync(p).isSymbolicLink();
-    } catch {
-      return false;
+      st = lstatSync(cur);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT" || (e as NodeJS.ErrnoException).code === "ENOTDIR") break; // missing: created later as a real dir
+      return `${dir} cannot be inspected (${(e as NodeJS.ErrnoException).code ?? "error"})`;
     }
-  };
-  const first = join(absRoot, rel.split(/[\\/]/)[0]);
-  if (isLink(first) || isLink(absDir)) return `${dir} is a symlink; workspace directories must be real directories inside ${root}`;
+    if (st.isSymbolicLink()) return `${dir} is or is below a symlink (${cur}); workspace directories must be real directories inside ${root}`;
+  }
   let probe = absDir;
   for (;;) {
     try {
@@ -170,14 +181,15 @@ export function unsafeWorkspacePath(root: string, dir: string): string | null {
  * archive version than the one now in the store, i.e. another step uploaded
  * meanwhile; then its contents are "replaced" by that archive.
  */
-export async function restoreWorkspace(ws: WorkspaceSync, tmpDir: string): Promise<RestoreResult> {
+export async function restoreWorkspace(ws: WorkspaceSync, tmpDir: string, abort?: AbortSignal): Promise<RestoreResult> {
+  const signal = () => (abort ? AbortSignal.any([AbortSignal.timeout(TRANSFER_TIMEOUT_MS), abort]) : AbortSignal.timeout(TRANSFER_TIMEOUT_MS));
   const exclude = ws.exclude ?? [];
   if (existsSync(ws.dir) && readdirSync(ws.dir).length > 0) {
     const record = readSyncRecord(ws);
     const kept = (baseline: Manifest): RestoreResult => ({ outcome: "kept", baseline, files: Object.keys(buildManifest(ws.dir, exclude)).length });
     // No record: nothing to compare against; what is here is taken as synced.
     if (!record || !ws.download_url) return kept(record?.manifest ?? buildManifest(ws.dir, exclude));
-    const res = await fetch(ws.download_url, { signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) });
+    const res = await fetch(ws.download_url, { signal: signal() });
     // The archive is gone: everything here still has to be uploaded.
     if (res.status === 404) return kept({});
     if (!res.ok || !res.body) throw new Error(`GET workspace archive: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
@@ -199,7 +211,7 @@ export async function restoreWorkspace(ws: WorkspaceSync, tmpDir: string): Promi
   }
   mkdirSync(ws.dir, { recursive: true });
   if (!ws.download_url) return { outcome: "empty", baseline: {}, files: 0 };
-  const res = await fetch(ws.download_url, { signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) });
+  const res = await fetch(ws.download_url, { signal: signal() });
   // Nothing uploaded yet: the first step of a run starts empty.
   if (res.status === 404) return { outcome: "empty", baseline: {}, files: 0 };
   if (!res.ok || !res.body) throw new Error(`GET workspace archive: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);

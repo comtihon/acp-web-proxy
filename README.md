@@ -243,6 +243,23 @@ are removed when the session ends regardless of `workspace_autoclean_days`.
 Without a workspace sync dir there is no sibling: `TMPDIR` is
 `<state_dir>/<connection>/.tmp`, which is removed at shutdown.
 
+The `.tmp-<name>` scratch dir is removed on session end **always**, by design:
+agents keep resume state in their home directories, not in `TMPDIR`, so nothing
+that must survive a session may be put there.
+
+Path checks for a `session/new` / `session/load` `cwd` (and a `cwd` chosen by
+the prepare hook) under `workspace_root`: a first component starting with `.` is
+refused (reserved), every existing component from the root down is `lstat`ed
+and any symlink, dangling ones included, is refused, and a `cwd` nested inside
+another live session's directory is refused. Remaining limit (TOCTOU): the
+check is not a lock, so an agent can still swap a component *inside its own*
+session directory for a link between the check and a later use; components
+directly under the root cannot be swapped by a session's agent.
+
+On shutdown the proxy waits at most 60 s for queued frames (e.g. a final upload
+notification), kills a running prepare hook and cancels a workspace restore in
+flight; stopping the process (SIGTERM/SIGINT) exits after 90 s at the latest.
+
 ### Dial mode
 
 ```yaml

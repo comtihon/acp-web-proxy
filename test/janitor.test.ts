@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, lstatSync, mkdirSync, readdirSync, mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { normalizeConfig, type ProxyConfig } from "../src/config.js";
-import { startServer, type ListenHandle } from "../src/server.js";
+import { closeWithDeadline, startServer, type ListenHandle } from "../src/server.js";
 import { startDial } from "../src/dial.js";
 import { silentLogger } from "../src/log.js";
 import { DAY_MS, MARKER_DIR, STARTUP_GRACE_MS, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
@@ -610,7 +610,7 @@ describe("_proxy/remove_workspace (dial mode)", () => {
 });
 
 describe("launch abort when connection is shut down during prepare hook", () => {
-  it("answers the launch with an error, spawns no agent, and shutdown waits for the launch", async () => {
+  it("answers the launch with an error, spawns no agent, and shutdown ends with the launch", async () => {
     const root = newRoot();
     const wsDir = join(root, "run-1");
     const signalFile = join(root, "hook-started");
@@ -631,10 +631,7 @@ describe("launch abort when connection is shut down during prepare hook", () => 
     await until(() => existsSync(signalFile)); // the prepare hook (2 s) is running
     const conn = [...h.registry.connections.values()][0];
     const down = conn.shutdown("test");
-    // shutdown() waits for the launch in flight: the dir stays live and the connection unreleased.
-    await new Promise((r) => setTimeout(r, 300));
-    expect(conn.isReleased).toBe(false);
-    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(true);
+    // shutdown() kills the prepare hook and waits for the launch in flight to end.
     const res = await launch;
     expect(String((res.error as { message?: string } | undefined)?.message)).toMatch(/shut down/);
     await down;
@@ -794,5 +791,105 @@ describe("per-session temp dir (TMPDIR)", () => {
     expect((init.result as { agentInfo: { tmpdir: string | null } }).agentInfo.tmpdir).toBe(expected);
     expect(existsSync(expected)).toBe(true);
     expect(readdirSync(root).filter((n) => n.startsWith(".tmp-"))).toEqual([]); // no sibling without a sync dir
+  });
+});
+
+describe("workspace path hardening (review round 8)", () => {
+  const msg = (r: { error?: unknown }) => String((r.error as { message?: string } | undefined)?.message ?? "");
+
+  it("refuses a dot-named session cwd that is a symlink out of the root", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 0);
+    symlinkSync(target, join(root, ".x"), "junction");
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 0 }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    const res = await c.call("session/new", { cwd: join(root, ".x", "repo"), mcpServers: [] });
+    expect(msg(res)).toMatch(/refused/);
+    expect(readdirSync(target)).toEqual(["work.txt"]);
+  });
+
+  it("refuses a dangling symlink in the middle of the path", async () => {
+    const root = newRoot();
+    mkdirSync(join(root, "run-1"));
+    const gone = join(newRoot(), "missing");
+    symlinkSync(gone, join(root, "run-1", "link"), "junction");
+    const h = await serve(cfg({ workspace_root: root }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    const res = await c.call("session/new", { cwd: join(root, "run-1", "link", "deep", "repo"), mcpServers: [] });
+    expect(msg(res)).toMatch(/refused/);
+    expect(existsSync(gone)).toBe(false);
+  });
+
+  it("refuses a session cwd nested inside another live session's directory", async () => {
+    const root = newRoot();
+    const h = await serve(cfg({ workspace_root: root }));
+    const a = await client(h.port);
+    await a.call("_proxy/launch", { config: { workspace: { dir: join(root, "run-1") } } });
+    const b = await client(h.port);
+    await b.call("_proxy/launch");
+    const res = await b.call("session/new", { cwd: join(root, "run-1", "sub"), mcpServers: [] });
+    expect(msg(res)).toMatch(/another live session/);
+    expect(existsSync(join(root, "run-1", "sub"))).toBe(false);
+    // its own dir is fine
+    expect((await b.call("session/new", { cwd: join(root, "run-2"), mcpServers: [] })).error).toBeUndefined();
+  });
+
+  it("refuses a symlinked cwd selected by the prepare hook and spawns no agent", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 0);
+    symlinkSync(target, join(root, "run-link"), "junction");
+    const spawned = join(root, "agent-spawned");
+    const out = JSON.stringify({ cwd: join(root, "run-link") });
+    const h = await serve(cfg({
+      workspace_root: root,
+      agents: {
+        fake: {
+          command: [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(spawned)},"x");setInterval(()=>{},1000)`],
+          hooks: { prepare: [process.execPath, "-e", `console.log(${JSON.stringify(out)})`] },
+        },
+      },
+    }));
+    const c = await client(h.port);
+    const res = await c.call("_proxy/launch");
+    expect(msg(res)).toMatch(/cwd refused/);
+    expect(h.registry.liveWorkspaceDirs().size).toBe(0);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(existsSync(spawned)).toBe(false);
+  });
+
+  it("shutdown during a slow prepare hook returns fast and kills the hook", async () => {
+    const root = newRoot();
+    const pidFile = join(root, "hook-pid");
+    const h = await serve(cfg({
+      workspace_root: root,
+      agents: {
+        fake: {
+          command: [process.execPath, FAKE],
+          hooks: {
+            prepare: [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`],
+          },
+        },
+      },
+    }));
+    const c = await client(h.port);
+    const launch = c.call("_proxy/launch");
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const conn = [...h.registry.connections.values()][0];
+    const t0 = Date.now();
+    await conn.shutdown("test");
+    expect(Date.now() - t0).toBeLessThan(8000);
+    expect(msg(await launch)).toMatch(/shut down/);
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    await until(() => !alive(), 4000);
+  }, 20000);
+
+  it("closeWithDeadline gives up on a closer that never finishes", async () => {
+    const t0 = Date.now();
+    expect(await closeWithDeadline([() => new Promise<void>(() => {}), () => Promise.resolve()], 150)).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(await closeWithDeadline([() => Promise.resolve()], 1000)).toBe(true);
   });
 });

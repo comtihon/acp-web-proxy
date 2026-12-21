@@ -40,6 +40,20 @@ export function tokenOk(header: string | undefined, tokens: string[]): boolean {
   });
 }
 
+/** Run `closers`; true when they finished, false when `deadlineMs` passed first. */
+export async function closeWithDeadline(closers: Array<() => Promise<void>>, deadlineMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((r) => {
+    timer = setTimeout(() => r(false), deadlineMs);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([Promise.allSettled(closers.map((c) => c())).then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class ConnectionRegistry {
   readonly connections = new Map<string, Connection>();
   /** Clean-up of session directories under `workspace_root`; null without one. */
@@ -54,7 +68,7 @@ export class ConnectionRegistry {
   }
 
   open(id?: string): Connection {
-    const conn = new Connection(this.cfg, this.log, id, this.janitor);
+    const conn: Connection = new Connection(this.cfg, this.log, id, this.janitor, () => this.liveWorkspaceDirs(conn));
     this.connections.set(conn.id, conn);
     conn.onClose = () => {
       this.connections.delete(conn.id);
@@ -68,11 +82,11 @@ export class ConnectionRegistry {
   }
 
   /** Session directories some open connection works in. */
-  liveWorkspaceDirs(): Set<string> {
+  liveWorkspaceDirs(except?: Connection): Set<string> {
     const live = new Set<string>();
     // Use isReleased (not isClosed) so dirs remain live during shutdown hooks,
     // preventing the janitor from deleting them between closed=true and onClose.
-    for (const c of this.connections.values()) if (!c.isReleased) for (const d of c.workspaceDirs) live.add(d);
+    for (const c of this.connections.values()) if (c !== except && !c.isReleased) for (const d of c.workspaceDirs) live.add(d);
     return live;
   }
 

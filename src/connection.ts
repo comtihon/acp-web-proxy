@@ -107,14 +107,18 @@ export class Connection {
     return this.sessionDirs;
   }
 
-  /** Mark `dir` as in use while this connection lives, so clean-up leaves it alone. */
-  private useDir(dir: string): void {
+  /**
+   * Mark `dir` as in use while this connection lives, so clean-up leaves it alone.
+   * Returns the session dir name (for awaitRemoval callers), or null.
+   */
+  private useDir(dir: string): string | null {
     const name = this.cfg.workspace_root ? sessionDirName(this.cfg.workspace_root, dir) : null;
     if (name) {
       this.sessionDirs.add(name);
-      // Touch the activity marker before mkdir so the janitor's rename-recheck sees us.
+      // Touch the activity marker so the janitor's rename-recheck sees us.
       if (this.janitor) void this.janitor.markLive(name).catch(() => {});
     }
+    return name;
   }
 
   get attached(): boolean {
@@ -234,7 +238,7 @@ export class Connection {
       return;
     }
     if (msg.method && msg.id !== undefined && msg.id !== null) this.pending.set(idKey(msg.id), msg.method);
-    const policed = this.applyPolicy(msg);
+    const policed = await this.applyPolicy(msg);
     this.agent!.send((await this.applyBroker(policed ? (JSON.parse(policed) as JsonRpc) : msg)) ?? policed ?? text);
   }
 
@@ -267,14 +271,17 @@ export class Connection {
   }
 
   /** Create a session's working directory when it lies in the runner workspace. */
-  private ensureWorkspace(msg: JsonRpc): void {
+  private async ensureWorkspace(msg: JsonRpc): Promise<void> {
     const root = this.cfg.workspace_root;
     if (!root || (msg.method !== "session/new" && msg.method !== "session/load")) return;
     const cwd = (msg.params as { cwd?: unknown } | undefined)?.cwd;
     if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
     const rel = relative(resolve(root), resolve(cwd));
     if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return;
-    this.useDir(cwd);
+    // useDir marks this connection live synchronously before we await the lock,
+    // so the janitor's post-rename liveness recheck sees us.
+    const name = this.useDir(cwd);
+    if (name && this.janitor) await this.janitor.awaitRemoval(name);
     try {
       mkdirSync(cwd, { recursive: true });
     } catch (err) {
@@ -283,8 +290,8 @@ export class Connection {
   }
 
   /** The frame to send instead of the client's, when policy changes it. */
-  private applyPolicy(msg: JsonRpc): string | null {
-    this.ensureWorkspace(msg);
+  private async applyPolicy(msg: JsonRpc): Promise<string | null> {
+    await this.ensureWorkspace(msg);
     if (this.cfg.policy.allow_stdio_mcp) return null;
     if (msg.method !== "session/new" && msg.method !== "session/load") return null;
     const params = msg.params as { mcpServers?: Array<Record<string, unknown>> } | undefined;
@@ -370,17 +377,22 @@ export class Connection {
 
     const ws = parseWorkspaceSync((launchConfig as Record<string, unknown>).workspace, this.cfg.workspace_root);
     if (typeof ws === "string") return ws;
-    if (ws) {
-      this.useDir(ws.dir);
+    // Inject .tmp into the exclude list so the per-session temp dir is never archived.
+    const wsEffective = ws ? { ...ws, exclude: [...(ws.exclude ?? []), ".tmp"] } : null;
+    if (wsEffective) {
+      // useDir marks this connection live synchronously before the lock await,
+      // so the janitor's rename-recheck sees us as live.
+      const wsName = this.useDir(wsEffective.dir);
+      if (wsName && this.janitor) await this.janitor.awaitRemoval(wsName);
       try {
-        this.restored = await restoreWorkspace(ws, this.stateDir);
+        this.restored = await restoreWorkspace(wsEffective, this.stateDir);
       } catch (e) {
-        this.log.error("workspace restore failed", { connection: this.id, dir: ws.dir, err: String(e) });
+        this.log.error("workspace restore failed", { connection: this.id, dir: wsEffective.dir, err: String(e) });
         return `workspace restore failed: ${(e as Error).message}`;
       }
-      this.workspace = ws;
+      this.workspace = wsEffective;
       this.baseline = this.restored.baseline;
-      this.log.info("workspace ready", { connection: this.id, dir: ws.dir, restore: this.restored.outcome, files: this.restored.files });
+      this.log.info("workspace ready", { connection: this.id, dir: wsEffective.dir, restore: this.restored.outcome, files: this.restored.files });
     }
 
     if (spec.hooks?.prepare) {
@@ -404,6 +416,21 @@ export class Connection {
     if (this.cfg.broker?.device_key_file || this.cfg.broker?.agent_token_file) {
       // git asks the proxy for credentials; the file is filled at session/new.
       Object.assign(env, gitCredentialEnv(join(this.stateDir, GIT_CREDENTIALS_FILE), env));
+    }
+    // Per-session temp dir: set TMPDIR/TMP/TEMP so agent temp files land inside the
+    // workspace and are removed with it on clean-up.  When workspace sync is not
+    // configured the state dir (also cleaned on shutdown) is used as the base.
+    if (this.cfg.workspace_root) {
+      const tmpBase = wsEffective ? wsEffective.dir : this.stateDir;
+      const sessionTmp = join(tmpBase, ".tmp");
+      try {
+        mkdirSync(sessionTmp, { recursive: true, mode: 0o700 });
+      } catch {
+        /* best effort */
+      }
+      env.TMPDIR = sessionTmp;
+      env.TMP = sessionTmp;
+      env.TEMP = sessionTmp;
     }
     this.log.info("launching agent", { connection: this.id, agent: name, command: command[0] });
     const agent = new AgentProcess({ command, env, cwd });

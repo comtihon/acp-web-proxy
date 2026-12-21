@@ -23,8 +23,14 @@
  * ended (`_proxy/remove_workspace` on the control socket); that request is
  * honoured only when clean-up is enabled (not -1), so the machine's owner
  * decides whether anything under `workspace_root` is ever deleted.
+ *
+ * TOCTOU protection: removals use an atomic rename-to-tombstone + per-name
+ * in-process lock.  Connections call awaitRemoval() after sessionDirs.add()
+ * but before mkdirSync/restoreWorkspace; the lock ensures they never create a
+ * directory while a removal is in progress for that name.
  */
 
+import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Logger } from "./log.js";
@@ -32,11 +38,23 @@ import { SYNC_DIR, syncRecordPath } from "./workspace.js";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+/** Stale tombstones older than this are cleaned up by the next sweep. */
+const TOMBSTONE_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
 /**
  * Dot-prefixed directory inside `workspace_root` where activity markers are
  * kept.  One file per session dir, its mtime = time of last recorded activity.
  */
 export const MARKER_DIR = ".acp-janitor";
+
+/**
+ * Normalise a session directory name for consistent comparison.
+ * On Windows the filesystem is case-insensitive; we lower-case names and strip
+ * trailing dots and spaces (Windows silently ignores them in paths).
+ */
+function normaliseName(name: string): string {
+  if (process.platform !== "win32") return name;
+  return name.toLowerCase().replace(/[. ]+$/, "");
+}
 
 /** The direct child of `root` that `path` is or lies in; null outside `root`, for `root` itself and for dot names. */
 export function sessionDirName(root: string, path: string): string | null {
@@ -46,9 +64,10 @@ export function sessionDirName(root: string, path: string): string | null {
   if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return null;
   const first = rel.split(/[\\/]/)[0];
   if (!first || first.startsWith(".")) return null;
-  // On Windows the filesystem is case-insensitive; normalise to lower-case so
-  // names from readdir (which preserves case) and from session params match.
-  return process.platform === "win32" ? first.toLowerCase() : first;
+  const normalised = normaliseName(first);
+  if (!normalised) return null; // empty after trailing-dot strip (win32)
+  if (process.platform === "win32" && normalised.includes(":")) return null; // drive letter in name
+  return normalised;
 }
 
 export type RemoveResult = { removed: true } | { removed: false; reason: "disabled" | "in use" | "absent" };
@@ -56,6 +75,12 @@ export type RemoveResult = { removed: true } | { removed: false; reason: "disabl
 export class WorkspaceJanitor {
   private timer: NodeJS.Timeout | null = null;
   private sweeping: Promise<void> | null = null;
+  /**
+   * Per-name in-process lock: each entry is the Promise for the most recent
+   * removal of that name.  New removals chain onto the previous one so they
+   * execute serially, preventing concurrent rename/recheck/rm on the same dir.
+   */
+  private readonly removals = new Map<string, Promise<boolean>>();
   readonly root: string;
 
   constructor(
@@ -88,6 +113,8 @@ export class WorkspaceJanitor {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     await this.sweeping?.catch(() => {});
+    // Drain any removals triggered outside sweep (sessionEnded, remove()).
+    await Promise.all([...this.removals.values()].map((p) => p.catch(() => {})));
   }
 
   /** The connections that used `names` ended: delete them (0) or record the end (N>0). */
@@ -115,6 +142,17 @@ export class WorkspaceJanitor {
     await this.touchMarker(name);
   }
 
+  /**
+   * Wait for any in-flight removal of `name` to settle before the caller
+   * creates or accesses the directory.  Connections call this after
+   * sessionDirs.add(name) so the rename-recheck in doRemove() always sees
+   * the connection as live and aborts / renames back before the connection
+   * touches the directory.
+   */
+  async awaitRemoval(name: string): Promise<void> {
+    await this.removals.get(this.caseFold(name))?.catch(() => {});
+  }
+
   /** Delete every session directory that is not live and whose time is up; one sweep at a time. */
   sweep(): Promise<void> {
     if (!this.enabled) return Promise.resolve();
@@ -134,11 +172,16 @@ export class WorkspaceJanitor {
       return; // no workspace yet
     }
 
-    // Clean up stale tombstones left by a previous process that crashed mid-removal.
+    // Clean up stale tombstones left by a previous process that crashed mid-removal
+    // (or by a rename-back failure).  Only remove tombstones older than 1 h so we
+    // never touch a tombstone that belongs to an in-flight removal in this process
+    // (which will have a very recent timestamp in its name).
     for (const e of entries) {
-      if (e.isDirectory() && e.name.startsWith(".trash-")) {
-        await rm(join(this.root, e.name), { recursive: true, force: true }).catch(() => {});
-      }
+      if (!e.isDirectory() || !e.name.startsWith(".trash-")) continue;
+      const tsStr = e.name.slice(e.name.lastIndexOf("-") + 1);
+      const ts = parseInt(tsStr, 10);
+      if (!isNaN(ts) && this.now() - ts < TOMBSTONE_MAX_AGE_MS) continue; // fresh — skip
+      await rm(join(this.root, e.name), { recursive: true, force: true }).catch(() => {});
     }
 
     const live = this.live();
@@ -155,7 +198,7 @@ export class WorkspaceJanitor {
       }
 
       if (this.days === 0) {
-        await this.removeName(e.name, "no session");
+        await this.removeName(name, "no session");
         continue;
       }
 
@@ -172,13 +215,32 @@ export class WorkspaceJanitor {
 
       if (this.now() - markerMtime <= maxAge) continue;
 
-      await this.removeName(e.name, `older than ${this.days} days`);
+      await this.removeName(name, `older than ${this.days} days`);
+    }
+
+    // Prune orphaned markers whose session directory no longer exists (e.g.
+    // deleted externally).  This keeps .acp-janitor/ from growing unboundedly.
+    try {
+      const markerFiles = await readdir(join(this.root, MARKER_DIR));
+      const dirNames = new Set(entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => this.caseFold(e.name)));
+      for (const markerName of markerFiles) {
+        if (!dirNames.has(markerName)) {
+          await rm(this.markerFile(markerName), { force: true }).catch(() => {});
+        }
+      }
+    } catch {
+      // .acp-janitor/ does not exist yet — nothing to prune.
     }
   }
 
   /**
    * Remove one session directory on request (carrier, when its run ended).
    * `dir` must be a direct child of `workspace_root`; a live one is kept.
+   *
+   * Security note: this method is called by the authenticated dial client
+   * (carrier) via `_proxy/remove_workspace` and trusts that the caller knows
+   * the run ended.  It removes the directory immediately without checking the
+   * activity marker; the hourly sweep is what checks marker age.
    */
   async remove(dir: string): Promise<RemoveResult> {
     if (typeof dir !== "string" || !isAbsolute(dir)) throw new Error("dir must be an absolute path");
@@ -190,20 +252,27 @@ export class WorkspaceJanitor {
     // The machine's owner opts in with workspace_autoclean_days; -1 keeps everything.
     if (!this.enabled) return { removed: false, reason: "disabled" };
     if (this.live().has(name)) return { removed: false, reason: "in use" };
+
+    let st;
     try {
-      await lstat(join(this.root, name));
+      st = await lstat(join(this.root, name));
     } catch {
       await this.removeSyncRecord(name);
+      await rm(this.markerFile(name), { force: true }).catch(() => {});
       return { removed: false, reason: "absent" };
     }
+    if (st.isSymbolicLink()) {
+      throw new Error(`dir is a symlink, not a session directory: ${dir}`);
+    }
+
     const removed = await this.removeName(name, "requested");
     // removeName returns false when a race made the dir live after our check.
     return removed ? { removed: true } : { removed: false, reason: "in use" };
   }
 
-  /** Normalise a name for case-insensitive comparison on win32. */
+  /** Normalise a name for case-insensitive / case-preserving comparison. */
   private caseFold(s: string): string {
-    return process.platform === "win32" ? s.toLowerCase() : s;
+    return normaliseName(s);
   }
 
   private markerFile(name: string): string {
@@ -224,27 +293,75 @@ export class WorkspaceJanitor {
   }
 
   /**
-   * Remove one session directory by name; returns true when it was actually
-   * deleted.  Uses an atomic rename-to-tombstone plus a liveness recheck to
-   * close the TOCTOU window between the caller's liveness snapshot and the
-   * actual removal: a new connection that added the dir to its sessionDirs
-   * after that snapshot will be seen here, and the directory is restored.
+   * Serialise removal for `name`: the new `fn` starts only after any previous
+   * removal for the same name has completed.  This is the per-name in-process
+   * lock that closes the mkdir-collision TOCTOU window.
    */
-  private async removeName(name: string, reason: string): Promise<boolean> {
+  private serialise(name: string, fn: () => Promise<boolean>): Promise<boolean> {
+    const key = this.caseFold(name);
+    const prev = this.removals.get(key) ?? Promise.resolve(false);
+    const next = prev.then(() => fn(), () => fn());
+    this.removals.set(key, next);
+    void next.finally(() => {
+      if (this.removals.get(key) === next) this.removals.delete(key);
+    });
+    return next;
+  }
+
+  /**
+   * Remove one session directory by name; returns true when it was actually
+   * deleted.  Always called through serialise() for the per-name lock.
+   *
+   * Uses a hash-based tombstone name (`.trash-<sha1[:12]>-<ts>`) to avoid
+   * ENAMETOOLONG and to allow the stale-tombstone cleanup to find only old
+   * entries (timestamp in the name).
+   *
+   * TOCTOU protocol:
+   *   1. Fresh liveness check under the lock (catches connections that called
+   *      useDir+sessionDirs.add after the caller's snapshot but before the lock).
+   *   2. Rename dir to tombstone (atomic; makes the dir invisible to the next
+   *      sweep's readdir).
+   *   3. Second liveness check (catches connections that called useDir after
+   *      the rename but are now awaiting awaitRemoval).
+   *   4a. If live: rename tombstone back.  If rename-back fails, log error and
+   *       leave tombstone — stale cleanup picks it up after 1 h.
+   *   4b. If not live: rm tombstone.
+   */
+  private removeName(name: string, reason: string): Promise<boolean> {
+    return this.serialise(name, () => this.doRemove(name, reason));
+  }
+
+  private async doRemove(name: string, reason: string): Promise<boolean> {
     const dir = join(this.root, name);
-    // Dot-prefixed tombstone: a concurrent sweep's readdir skips it.
-    const tombstone = join(this.root, `.trash-${name}-${this.now()}`);
+
+    // Fresh check under the lock: a connection may have called useDir+sessionDirs.add
+    // between the caller's snapshot and now.
+    if (this.live().has(this.caseFold(name))) return false;
+
+    // Short hash keeps the tombstone name under any filesystem's component limit.
+    const hash = createHash("sha1").update(name).digest("hex").slice(0, 12);
+    const tombstone = join(this.root, `.trash-${hash}-${this.now()}`);
+
     try {
       await rename(dir, tombstone);
     } catch {
-      return false; // gone already or inaccessible
-    }
-    // Recheck liveness after the rename: a connection may have added the dir
-    // to its sessionDirs after the caller's initial liveness snapshot.
-    if (this.live().has(this.caseFold(name))) {
-      await rename(tombstone, dir).catch(() => {});
+      // Dir is already gone (another removal beat us, or external deletion).
+      this.log.info("workspace: dir already absent", { dir, reason });
       return false;
     }
+
+    // Second liveness check: a connection that called useDir and is now awaiting
+    // awaitRemoval() will be visible here.
+    if (this.live().has(this.caseFold(name))) {
+      const restored = await rename(tombstone, dir).then(() => true, () => false);
+      if (!restored) {
+        // The tombstone must not be rm'd here — the stale cleanup will handle it
+        // after TOMBSTONE_MAX_AGE_MS, giving a window for manual recovery.
+        this.log.error("workspace: failed to restore tombstone after liveness flip; tombstone will be cleaned up later", { dir, tombstone });
+      }
+      return false;
+    }
+
     try {
       await rm(tombstone, { recursive: true, force: true });
       this.log.info("workspace removed", { dir, reason });

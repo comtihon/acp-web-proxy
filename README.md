@@ -210,7 +210,9 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
   for example, carrier reconnects after a network drop or resumes a run across
   `waiting_quota` pauses — `0` deletes the directory after the first connection
   ends, before the next one starts. Use `N > 0` whenever a directory may be
-  shared across connections.
+  shared across connections. At proxy startup the initial sweep runs immediately,
+  so directories from runs whose connection was open when the proxy was last
+  stopped are also deleted with `0`.
 - `N > 0`: session activity is tracked in a sidecar marker
   (`<workspace_root>/.acp-janitor/<name>`), written on session start, session
   end, and each hourly sweep for live directories. A directory is deleted once
@@ -219,9 +221,14 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
   from then, so no directory is deleted before the proxy has observed it for at
   least `N` days.
 
-Names starting with `.` (`.carrier-sync`) and symlinks are left alone; a
-deleted directory's sync record goes with it. Files agents write outside
-`workspace_root` (`/tmp`) are not covered.
+Names starting with `.` (`.carrier-sync`) and symlinks are never deleted by
+a sweep; `_proxy/remove_workspace` also refuses a symlink target. A deleted
+directory's sync record goes with it. When `workspace_root` is configured the
+proxy sets `TMPDIR`, `TMP` and `TEMP` for each agent to
+`<session workspace dir>/.tmp` (created with mode 0700, excluded from workspace
+archives), so agent temp files land inside the workspace and are removed with
+it. Without workspace sync the temp dir is inside the connection's state dir
+and is removed at shutdown.
 
 ### Dial mode
 
@@ -245,7 +252,10 @@ deletes a session directory directly in `workspace_root` once its run ended
 (`{removed: true}`, or `{removed: false, reason: "disabled" | "in use" |
 "absent"}`); it is honoured only when the machine enabled
 [workspace clean-up](#workspace-clean-up), and never for a directory an open
-connection still uses. The control socket reconnects with
+connection still uses. This method trusts the authenticated dial client
+(carrier) and removes the directory immediately, regardless of its activity
+marker's age; marker age is only checked by the hourly sweep.
+The control socket reconnects with
 exponential backoff (`reconnect_s` … `reconnect_max_s`, with jitter) and stops
 for good when the client refuses the token (HTTP 401/403, close 4401/4403).
 

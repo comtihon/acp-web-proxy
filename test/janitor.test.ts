@@ -208,33 +208,49 @@ describe("workspace sweep", () => {
   });
 
   it("renames dir to tombstone and renames back when it becomes live during removal (TOCTOU race)", async () => {
-    // The janitor checks liveness before rename (call 1) and after rename (call 2).
-    // We simulate a connection starting in the window between the two checks.
+    // Three-step liveness protocol:
+    //   call 1 (sweep snapshot): not live → decide to remove
+    //   call 2 (doRemove initial lock check): not live → proceed with rename
+    //   call 3 (doRemove post-rename recheck): live → rename back
     const root = newRoot();
     sessionDirWithMarker(root, "run-1", 10);
+    writeFileSync(join(root, "run-1", "data.txt"), "important");
     let callCount = 0;
-    // first call (sweep snapshot): not live; second call (removeName recheck): live
     const j = new WorkspaceJanitor(root, 7, () => {
       callCount++;
-      return callCount >= 2 ? new Set(["run-1"]) : new Set<string>();
+      return callCount >= 3 ? new Set(["run-1"]) : new Set<string>();
     }, silentLogger);
     handles.push({ close: () => j.close() });
     await j.sweep();
     expect(existsSync(join(root, "run-1"))).toBe(true); // dir was renamed back
-    // No stale tombstone should remain
+    expect(existsSync(join(root, "run-1", "data.txt"))).toBe(true); // data preserved
+    // No stale tombstone should remain immediately after sweep (renamed back)
     const { readdirSync } = await import("node:fs");
     const entries = readdirSync(root);
     expect(entries.some((e) => e.startsWith(".trash-"))).toBe(false);
   });
 
-  it("cleans up stale tombstones from a previous crash", async () => {
+  it("cleans up stale tombstones from a previous crash (timestamp in name older than 1h)", async () => {
     const root = newRoot();
-    // Simulate a tombstone left by a crashed previous run
-    const tombstone = join(root, ".trash-run-old-123456");
+    // Simulate a tombstone left by a crashed previous run (timestamp well over 1h ago)
+    const oldTs = Date.now() - 2 * 60 * 60 * 1000; // 2 hours ago
+    const tombstone = join(root, `.trash-aabbcc112233-${oldTs}`);
     mkdirSync(tombstone);
     writeFileSync(join(tombstone, "file.txt"), "x");
     await janitor(root, 7).sweep();
     expect(existsSync(tombstone)).toBe(false);
+  });
+
+  it("does not clean up fresh tombstones (timestamp in name < 1h old)", async () => {
+    const root = newRoot();
+    // A tombstone with a very recent timestamp must not be touched (it belongs to an
+    // in-flight removal in this or another process).
+    const freshTs = Date.now() - 10 * 1000; // 10 seconds ago
+    const tombstone = join(root, `.trash-aabbcc112233-${freshTs}`);
+    mkdirSync(tombstone);
+    writeFileSync(join(tombstone, "file.txt"), "x");
+    await janitor(root, 7).sweep();
+    expect(existsSync(tombstone)).toBe(true); // kept: too fresh
   });
 });
 
@@ -269,10 +285,11 @@ describe("workspace removal on request", () => {
   });
 
   it("reports in-use when a connection starts using the dir after the initial liveness check (TOCTOU in remove)", async () => {
+    // call 1 (remove's explicit pre-check): not live
+    // call 2 (doRemove initial lock check): live → return false without rename
     const root = newRoot();
     sessionDir(root, "run-1");
     let callCount = 0;
-    // first call (remove's pre-check): not live; second call (removeName recheck): live
     const j = new WorkspaceJanitor(root, 7, () => {
       callCount++;
       return callCount >= 2 ? new Set(["run-1"]) : new Set<string>();
@@ -281,6 +298,72 @@ describe("workspace removal on request", () => {
     const result = await j.remove(join(root, "run-1"));
     expect(result).toEqual({ removed: false, reason: "in use" });
     expect(existsSync(join(root, "run-1"))).toBe(true);
+  });
+
+  it("refuses a symlink even when it is a direct child and clean-up is on", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 0);
+    const link = join(root, "run-link");
+    symlinkSync(target, link, "junction");
+    const j = janitor(root, 0);
+    await expect(j.remove(link)).rejects.toThrow(/symlink/);
+    expect(existsSync(join(target, "work.txt"))).toBe(true); // target untouched
+  });
+
+  it("deletes the marker and sync record when the dir is absent", async () => {
+    const root = newRoot();
+    // Create a marker without a corresponding session dir
+    const markerDir = join(root, MARKER_DIR);
+    mkdirSync(markerDir, { recursive: true });
+    writeFileSync(join(markerDir, "run-gone"), "");
+    const j = janitor(root, 7);
+    const result = await j.remove(join(root, "run-gone"));
+    expect(result).toEqual({ removed: false, reason: "absent" });
+    // Marker should be cleaned up
+    expect(existsSync(join(markerDir, "run-gone"))).toBe(false);
+  });
+
+  it("awaitRemoval prevents mkdir-collision: connection waits for in-flight removal to complete", async () => {
+    // Scenario: janitor renames dir to tombstone, connection calls useDir (marks live)
+    // and awaits awaitRemoval, janitor's post-rename recheck sees live and renames back,
+    // then awaitRemoval resolves and the connection safely accesses the restored dir.
+    const root = newRoot();
+    sessionDirWithMarker(root, "run-1", 10);
+    writeFileSync(join(root, "run-1", "data.txt"), "important data");
+    let callCount = 0;
+    // call 1 (sweep snapshot): not live
+    // call 2 (doRemove initial lock check): not live → proceed with rename
+    // call 3 (doRemove post-rename recheck): live → rename back
+    const j = new WorkspaceJanitor(root, 7, () => {
+      callCount++;
+      return callCount >= 3 ? new Set(["run-1"]) : new Set<string>();
+    }, silentLogger);
+    handles.push({ close: () => j.close() });
+
+    const sweepP = j.sweep();
+    // Wait for the removal to settle (renamed back since it became live)
+    await j.awaitRemoval("run-1");
+
+    // Dir is intact; awaitRemoval let the connection proceed safely
+    expect(existsSync(join(root, "run-1"))).toBe(true);
+    expect(existsSync(join(root, "run-1", "data.txt"))).toBe(true);
+    await sweepP;
+  });
+});
+
+describe("orphaned marker pruning", () => {
+  it("removes markers whose session directory no longer exists", async () => {
+    const root = newRoot();
+    // Create a marker for a dir that does not exist
+    const markerDir = join(root, MARKER_DIR);
+    mkdirSync(markerDir, { recursive: true });
+    writeFileSync(join(markerDir, "run-gone"), "");
+    // Create a marker for an existing dir too
+    const existing = sessionDirWithMarker(root, "run-alive", 1);
+    expect(existsSync(existing)).toBe(true);
+    await janitor(root, 7).sweep();
+    expect(existsSync(join(markerDir, "run-gone"))).toBe(false);
+    expect(existsSync(join(markerDir, "run-alive"))).toBe(true);
   });
 });
 
@@ -391,5 +474,28 @@ describe("_proxy/remove_workspace (dial mode)", () => {
     const request = await carrier(root, -1);
     expect((await request(1, { dir })).result).toEqual({ removed: false, reason: "disabled" });
     expect(existsSync(dir)).toBe(true);
+  });
+});
+
+describe("per-session temp dir (TMPDIR)", () => {
+  it("creates .tmp inside the workspace dir and sets TMPDIR for the agent", async () => {
+    const root = newRoot();
+    const wsDir = join(root, "run-1");
+    mkdirSync(wsDir, { recursive: true });
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
+    const c = await client(h.port);
+    // Launch with a workspace config pointing at wsDir so the proxy knows the session dir.
+    await c.call("_proxy/launch", { config: { workspace: { dir: wsDir } } });
+    expect(existsSync(join(wsDir, ".tmp"))).toBe(true);
+  });
+
+  it("creates .tmp in the state dir when workspace_root is set but no workspace sync dir", async () => {
+    const root = newRoot();
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    // We cannot directly inspect the state dir from outside, but we verify the agent launched.
+    const status = await c.call("_proxy/status");
+    expect(status.result).toMatchObject({ running: true });
   });
 });

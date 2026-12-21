@@ -60,6 +60,19 @@ async function fakeCarrier(onConnection: (ws: WebSocket, req: http.IncomingMessa
   return { port: () => (server.address() as { port: number }).port, server };
 }
 
+describe("built package", () => {
+  it("loads the published entry point as Node ESM and emits its declarations", () => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", 'import { startServer } from "./dist/index.js";'], {
+      cwd: resolve(__dirname, ".."),
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(resolve(__dirname, "../dist/index.d.ts"), "utf8")).toContain("startServer");
+  });
+});
+
 describe("spawn on Windows", () => {
   it("runs .cmd shims through cmd.exe with escaped arguments", () => {
     const dir = mkdtempSync(join(tmpdir(), "acpwp-bin-"));

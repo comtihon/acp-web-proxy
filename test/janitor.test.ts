@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { rm as rmAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
@@ -7,8 +8,8 @@ import { normalizeConfig, type ProxyConfig } from "../src/config.js";
 import { startServer, type ListenHandle } from "../src/server.js";
 import { startDial } from "../src/dial.js";
 import { silentLogger } from "../src/log.js";
-import { DAY_MS, MARKER_DIR, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
-import { syncRecordPath, writeSyncRecord } from "../src/workspace.js";
+import { DAY_MS, MARKER_DIR, STARTUP_GRACE_MS, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
+import { buildManifest, syncRecordPath, writeSyncRecord } from "../src/workspace.js";
 
 const FAKE = resolve(__dirname, "fixtures/fake-agent.mjs");
 const TOKEN = "s3cret";
@@ -187,13 +188,16 @@ describe("workspace sweep", () => {
     expect(existsSync(join(target, "work.txt"))).toBe(true);
   });
 
-  it("deletes nothing with -1, and every directory that is not live with 0", async () => {
+  it("deletes nothing with -1, and every old-marker directory that is not live with 0", async () => {
     const root = newRoot();
-    const a = sessionDir(root, "run-a", 400);
+    // days=-1: nothing deleted regardless of age
+    const a = sessionDirWithMarker(root, "run-a", 400); // marker 400d old
     await janitor(root, -1).sweep();
     expect(existsSync(a)).toBe(true);
-    const b = sessionDir(root, "run-b");
-    const live = sessionDir(root, "run-live");
+    // days=0: dirs with markers older than STARTUP_GRACE_MS (1h) are deleted; live ones kept.
+    // Use ageDays=2 (48h > 1h grace) so both are eligible.
+    const b = sessionDirWithMarker(root, "run-b", 2);
+    const live = sessionDirWithMarker(root, "run-live", 2);
     await janitor(root, 0, ["run-live"]).sweep();
     expect(existsSync(a)).toBe(false);
     expect(existsSync(b)).toBe(false);
@@ -207,50 +211,33 @@ describe("workspace sweep", () => {
     await until(() => !existsSync(old));
   });
 
-  it("renames dir to tombstone and renames back when it becomes live during removal (TOCTOU race)", async () => {
-    // Three-step liveness protocol:
-    //   call 1 (sweep snapshot): not live → decide to remove
-    //   call 2 (doRemove initial lock check): not live → proceed with rename
-    //   call 3 (doRemove post-rename recheck): live → rename back
+  it("aborts removal when dir becomes live under the per-name lock (TOCTOU protection)", async () => {
+    // The initial live check inside the lock catches connections that called
+    // sessionDirs.add() after the sweep's snapshot but before the lock was acquired.
     const root = newRoot();
     sessionDirWithMarker(root, "run-1", 10);
     writeFileSync(join(root, "run-1", "data.txt"), "important");
     let callCount = 0;
+    // call 1 (sweep snapshot): not live → decide to remove
+    // call 2 (doRemove initial lock check): live → abort
     const j = new WorkspaceJanitor(root, 7, () => {
       callCount++;
-      return callCount >= 3 ? new Set(["run-1"]) : new Set<string>();
+      return callCount >= 2 ? new Set(["run-1"]) : new Set<string>();
     }, silentLogger);
     handles.push({ close: () => j.close() });
     await j.sweep();
-    expect(existsSync(join(root, "run-1"))).toBe(true); // dir was renamed back
+    expect(existsSync(join(root, "run-1"))).toBe(true); // dir was kept
     expect(existsSync(join(root, "run-1", "data.txt"))).toBe(true); // data preserved
-    // No stale tombstone should remain immediately after sweep (renamed back)
-    const { readdirSync } = await import("node:fs");
-    const entries = readdirSync(root);
-    expect(entries.some((e) => e.startsWith(".trash-"))).toBe(false);
   });
 
-  it("cleans up stale tombstones from a previous crash (timestamp in name older than 1h)", async () => {
+  it("cleans up leftover .trash dirs from a previous proxy version that used rename-to-tombstone", async () => {
     const root = newRoot();
-    // Simulate a tombstone left by a crashed previous run (timestamp well over 1h ago)
-    const oldTs = Date.now() - 2 * 60 * 60 * 1000; // 2 hours ago
-    const tombstone = join(root, `.trash-aabbcc112233-${oldTs}`);
+    // Simulate a tombstone dir left by old code
+    const tombstone = join(root, ".trash-aabbcc112233-9999999999999");
     mkdirSync(tombstone);
     writeFileSync(join(tombstone, "file.txt"), "x");
     await janitor(root, 7).sweep();
     expect(existsSync(tombstone)).toBe(false);
-  });
-
-  it("does not clean up fresh tombstones (timestamp in name < 1h old)", async () => {
-    const root = newRoot();
-    // A tombstone with a very recent timestamp must not be touched (it belongs to an
-    // in-flight removal in this or another process).
-    const freshTs = Date.now() - 10 * 1000; // 10 seconds ago
-    const tombstone = join(root, `.trash-aabbcc112233-${freshTs}`);
-    mkdirSync(tombstone);
-    writeFileSync(join(tombstone, "file.txt"), "x");
-    await janitor(root, 7).sweep();
-    expect(existsSync(tombstone)).toBe(true); // kept: too fresh
   });
 });
 
@@ -285,8 +272,8 @@ describe("workspace removal on request", () => {
   });
 
   it("reports in-use when a connection starts using the dir after the initial liveness check (TOCTOU in remove)", async () => {
-    // call 1 (remove's explicit pre-check): not live
-    // call 2 (doRemove initial lock check): live → return false without rename
+    // call 1 (remove()'s explicit pre-check): not live
+    // call 2 (doRemove initial lock check): live → return false, nothing deleted
     const root = newRoot();
     sessionDir(root, "run-1");
     let callCount = 0;
@@ -323,31 +310,41 @@ describe("workspace removal on request", () => {
     expect(existsSync(join(markerDir, "run-gone"))).toBe(false);
   });
 
-  it("awaitRemoval prevents mkdir-collision: connection waits for in-flight removal to complete", async () => {
-    // Scenario: janitor renames dir to tombstone, connection calls useDir (marks live)
-    // and awaits awaitRemoval, janitor's post-rename recheck sees live and renames back,
-    // then awaitRemoval resolves and the connection safely accesses the restored dir.
+  it("awaitRemoval blocks until in-flight rm completes, giving the connection a stable state", async () => {
+    // The injected slowRm stalls the actual rm call.  awaitRemoval() must not resolve
+    // until after doRemove's rm completes.  This is the core lock property: a connection
+    // that calls awaitRemoval() after the removal starts will never mkdir while rm runs.
     const root = newRoot();
     sessionDirWithMarker(root, "run-1", 10);
-    writeFileSync(join(root, "run-1", "data.txt"), "important data");
-    let callCount = 0;
-    // call 1 (sweep snapshot): not live
-    // call 2 (doRemove initial lock check): not live → proceed with rename
-    // call 3 (doRemove post-rename recheck): live → rename back
-    const j = new WorkspaceJanitor(root, 7, () => {
-      callCount++;
-      return callCount >= 3 ? new Set(["run-1"]) : new Set<string>();
-    }, silentLogger);
+
+    let rmEntered = false;
+    let resolveRm!: () => void;
+    const slowRm = async (path: string, opts?: { recursive?: boolean; force?: boolean }) => {
+      rmEntered = true;
+      await new Promise<void>((r) => { resolveRm = r; });
+      await rmAsync(path, opts);
+    };
+
+    const j = new WorkspaceJanitor(root, 7, () => new Set<string>(), silentLogger, Date.now, slowRm);
     handles.push({ close: () => j.close() });
 
     const sweepP = j.sweep();
-    // Wait for the removal to settle (renamed back since it became live)
-    await j.awaitRemoval("run-1");
+    // Wait for the rm to have been entered (so the removal is in progress).
+    await until(() => rmEntered);
 
-    // Dir is intact; awaitRemoval let the connection proceed safely
-    expect(existsSync(join(root, "run-1"))).toBe(true);
-    expect(existsSync(join(root, "run-1", "data.txt"))).toBe(true);
-    await sweepP;
+    // awaitRemoval must not have resolved yet (rm is blocked).
+    let awaited = false;
+    const awaitP = j.awaitRemoval("run-1").then(() => { awaited = true; });
+    // Give microtasks a chance to settle; awaitRemoval should still be blocked.
+    await new Promise<void>((r) => setTimeout(r, 10));
+    expect(awaited).toBe(false);
+
+    // Unblock rm.
+    resolveRm!();
+    await Promise.all([sweepP, awaitP]);
+
+    expect(awaited).toBe(true);
+    expect(existsSync(join(root, "run-1"))).toBe(false); // rm completed
   });
 });
 
@@ -364,6 +361,69 @@ describe("orphaned marker pruning", () => {
     await janitor(root, 7).sweep();
     expect(existsSync(join(markerDir, "run-gone"))).toBe(false);
     expect(existsSync(join(markerDir, "run-alive"))).toBe(true);
+  });
+});
+
+describe("symlink session dirs are skipped at session end", () => {
+  it("sessionEnded skips a symlink dir and does not follow its target", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "real-session", 0);
+    const link = join(root, "run-link");
+    symlinkSync(target, link, "junction");
+    // days=0 would delete immediately; symlink should be refused silently
+    const j = new WorkspaceJanitor(root, 0, () => new Set<string>(), silentLogger);
+    handles.push({ close: () => j.close() });
+    await j.sessionEnded(["run-link"]);
+    // Target must be untouched
+    expect(existsSync(join(target, "work.txt"))).toBe(true);
+  });
+});
+
+describe("startup sweep grace (days=0)", () => {
+  it("keeps dirs with a fresh marker and writes first-seen for dirs with no marker", async () => {
+    const root = newRoot();
+    // Dir with a fresh marker (< STARTUP_GRACE_MS): must be kept
+    const fresh = sessionDirWithMarker(root, "run-fresh", 0); // marker ≈ now
+    // Dir with no marker: must get a first-seen marker and be kept
+    const noMarker = sessionDir(root, "run-no-marker", 0);
+    // Dir with an old marker (> STARTUP_GRACE_MS): must be deleted
+    const old = sessionDirWithMarker(root, "run-old", 0);
+    utimesSync(join(root, MARKER_DIR, "run-old"),
+      new Date(Date.now() - 2 * STARTUP_GRACE_MS), new Date(Date.now() - 2 * STARTUP_GRACE_MS));
+
+    await janitor(root, 0).sweep();
+
+    expect(existsSync(fresh)).toBe(true);     // fresh marker → kept
+    expect(existsSync(noMarker)).toBe(true);  // no marker → first-seen, kept
+    expect(existsSync(old)).toBe(false);      // old marker → deleted
+  });
+
+  it("sessionEnded still deletes immediately without grace (days=0)", async () => {
+    // The grace period applies only to the sweep, not to explicit session end.
+    const root = newRoot();
+    sessionDirWithMarker(root, "run-1", 0); // fresh marker
+    const j = janitor(root, 0);
+    await j.sessionEnded(["run-1"]);
+    expect(existsSync(join(root, "run-1"))).toBe(false);
+  });
+});
+
+describe(".tmp workspace exclusion", () => {
+  it("excludes top-level .tmp from buildManifest but keeps nested .tmp dirs", () => {
+    const root = newRoot();
+    const dir = join(root, "run-1");
+    mkdirSync(join(dir, ".tmp"), { recursive: true });
+    writeFileSync(join(dir, ".tmp", "cache.bin"), "x");
+    mkdirSync(join(dir, "src", ".tmp"), { recursive: true });
+    writeFileSync(join(dir, "src", ".tmp", "nested.txt"), "y");
+    writeFileSync(join(dir, "src", "app.ts"), "code");
+
+    const manifest = buildManifest(dir, ["./.tmp"]);
+    // Top-level .tmp and its contents are excluded
+    expect(manifest[".tmp/cache.bin"]).toBeUndefined();
+    // Nested .tmp inside src/ must be kept (not affected by anchored exclusion)
+    expect(manifest["src/.tmp/nested.txt"]).toBeTruthy();
+    expect(manifest["src/app.ts"]).toBeTruthy();
   });
 });
 
@@ -484,9 +544,12 @@ describe("per-session temp dir (TMPDIR)", () => {
     mkdirSync(wsDir, { recursive: true });
     const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
     const c = await client(h.port);
-    // Launch with a workspace config pointing at wsDir so the proxy knows the session dir.
     await c.call("_proxy/launch", { config: { workspace: { dir: wsDir } } });
     expect(existsSync(join(wsDir, ".tmp"))).toBe(true);
+    // Verify the agent sees TMPDIR set to wsDir/.tmp via the fake-agent's initialize response.
+    const initResult = await c.call("initialize", { protocolVersion: 1, capabilities: {} });
+    const agentInfo = (initResult.result as { agentInfo?: { tmpdir?: string | null } }).agentInfo;
+    expect(agentInfo?.tmpdir).toBe(join(wsDir, ".tmp"));
   });
 
   it("creates .tmp in the state dir when workspace_root is set but no workspace sync dir", async () => {
@@ -494,7 +557,7 @@ describe("per-session temp dir (TMPDIR)", () => {
     const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
     const c = await client(h.port);
     await c.call("_proxy/launch");
-    // We cannot directly inspect the state dir from outside, but we verify the agent launched.
+    // The agent launched successfully; .tmp in stateDir is not directly observable here.
     const status = await c.call("_proxy/status");
     expect(status.result).toMatchObject({ running: true });
   });

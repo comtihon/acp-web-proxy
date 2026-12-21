@@ -212,8 +212,19 @@ function synced(ws: WorkspaceSync, version: string | null, outcome: RestoreOutco
 
 /** Walk `dir`: regular files and symlinks (not followed), minus `exclude` matches. */
 export function buildManifest(dir: string, exclude: string[] = []): Manifest {
-  const matchers = exclude.map(globToRegExp);
-  const excluded = (rel: string) => matchers.some((re) => re.test(rel) || rel.split("/").some((part) => re.test(part)));
+  // Patterns starting with "./" are anchored to the workspace top level: only the first
+  // path component is compared (the rest of the path is implicitly included under it).
+  // This prevents a pattern like "./.tmp" from accidentally excluding nested dirs named
+  // ".tmp" deep inside a user project.  Unanchored patterns (without "./") still match
+  // any component, consistent with existing behaviour.
+  const matchers = exclude.map((e) => ({ re: globToRegExp(e), anchored: e.startsWith("./") }));
+  const excluded = (rel: string) => matchers.some(({ re, anchored }) => {
+    if (anchored) {
+      // Top-level only: check the first path component (excludes the dir and all its contents).
+      return re.test(rel.split("/")[0]);
+    }
+    return re.test(rel) || rel.split("/").some((part) => re.test(part));
+  });
   const out: Manifest = {};
   const walk = (abs: string, rel: string) => {
     let names: string[];

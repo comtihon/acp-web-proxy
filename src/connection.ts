@@ -377,11 +377,14 @@ export class Connection {
 
     const ws = parseWorkspaceSync((launchConfig as Record<string, unknown>).workspace, this.cfg.workspace_root);
     if (typeof ws === "string") return ws;
-    // Inject .tmp into the exclude list so the per-session temp dir is never archived.
-    const wsEffective = ws ? { ...ws, exclude: [...(ws.exclude ?? []), ".tmp"] } : null;
+    // Inject ./.tmp (anchored to workspace top level) into the exclude list so the
+    // per-session temp dir is never archived.  The "./" prefix tells buildManifest
+    // and tar to anchor the pattern to the workspace root, so nested dirs named .tmp
+    // inside user projects are not affected.
+    const wsEffective = ws ? { ...ws, exclude: [...(ws.exclude ?? []), "./.tmp"] } : null;
     if (wsEffective) {
       // useDir marks this connection live synchronously before the lock await,
-      // so the janitor's rename-recheck sees us as live.
+      // so the liveness check in doRemove() sees us and skips the removal.
       const wsName = this.useDir(wsEffective.dir);
       if (wsName && this.janitor) await this.janitor.awaitRemoval(wsName);
       try {
@@ -395,6 +398,32 @@ export class Connection {
       this.log.info("workspace ready", { connection: this.id, dir: wsEffective.dir, restore: this.restored.outcome, files: this.restored.files });
     }
 
+    // Per-session temp dir: set TMPDIR/TMP/TEMP so agent temp files land inside the
+    // workspace and are removed with it on clean-up.  Setting this before the prepare
+    // hook runs ensures hooks also get the redirected temp dir.
+    // With -1 (no clean-up) the .tmp dir is still created but never automatically
+    // removed; recommend N>0 when TMPDIR relocation is used.
+    // Note: when no workspace sync is configured, .tmp is under stateDir and is
+    // removed at connection shutdown; contents may be lost on a proxy crash.
+    if (this.cfg.workspace_root) {
+      const tmpBase = wsEffective ? wsEffective.dir : this.stateDir;
+      const sessionTmp = join(tmpBase, ".tmp");
+      try {
+        mkdirSync(sessionTmp, { recursive: true, mode: 0o700 });
+      } catch {
+        /* best effort */
+      }
+      this.hookEnv.TMPDIR = sessionTmp;
+      this.hookEnv.TMP = sessionTmp;
+      this.hookEnv.TEMP = sessionTmp;
+    }
+
+    // Track spec.cwd as a live workspace dir so clean-up leaves it alone.
+    if (cwd) {
+      const specCwdName = this.useDir(cwd);
+      if (specCwdName && this.janitor) await this.janitor.awaitRemoval(specCwdName);
+    }
+
     if (spec.hooks?.prepare) {
       const res = await runHook(spec.hooks.prepare, JSON.stringify(launchConfig), { ...this.hookEnv, ...callerEnv }, cwd);
       if (res.code !== 0) {
@@ -405,7 +434,12 @@ export class Connection {
         const out = parsePrepareOutput(res.stdout);
         if (out.command?.length) command = out.command;
         if (out.args?.length) command = [...command, ...out.args];
-        if (out.cwd) cwd = out.cwd;
+        if (out.cwd) {
+          cwd = out.cwd;
+          // Track the cwd the prepare hook selected as a live workspace dir.
+          const hookCwdName = this.useDir(cwd);
+          if (hookCwdName && this.janitor) await this.janitor.awaitRemoval(hookCwdName);
+        }
         extraEnv = out.env ?? {};
       } catch (e) {
         return String((e as Error).message);
@@ -416,21 +450,6 @@ export class Connection {
     if (this.cfg.broker?.device_key_file || this.cfg.broker?.agent_token_file) {
       // git asks the proxy for credentials; the file is filled at session/new.
       Object.assign(env, gitCredentialEnv(join(this.stateDir, GIT_CREDENTIALS_FILE), env));
-    }
-    // Per-session temp dir: set TMPDIR/TMP/TEMP so agent temp files land inside the
-    // workspace and are removed with it on clean-up.  When workspace sync is not
-    // configured the state dir (also cleaned on shutdown) is used as the base.
-    if (this.cfg.workspace_root) {
-      const tmpBase = wsEffective ? wsEffective.dir : this.stateDir;
-      const sessionTmp = join(tmpBase, ".tmp");
-      try {
-        mkdirSync(sessionTmp, { recursive: true, mode: 0o700 });
-      } catch {
-        /* best effort */
-      }
-      env.TMPDIR = sessionTmp;
-      env.TMP = sessionTmp;
-      env.TEMP = sessionTmp;
     }
     this.log.info("launching agent", { connection: this.id, agent: name, command: command[0] });
     const agent = new AgentProcess({ command, env, cwd });

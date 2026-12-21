@@ -210,9 +210,12 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
   for example, carrier reconnects after a network drop or resumes a run across
   `waiting_quota` pauses — `0` deletes the directory after the first connection
   ends, before the next one starts. Use `N > 0` whenever a directory may be
-  shared across connections. At proxy startup the initial sweep runs immediately,
-  so directories from runs whose connection was open when the proxy was last
-  stopped are also deleted with `0`.
+  shared across connections. The startup sweep (and the hourly one) keeps a
+  directory for a **1-hour grace period**: one whose activity marker is newer
+  than an hour, or that has no marker yet (it gets one and waits an hour), is
+  not deleted, so a restarted proxy does not destroy work a client is about to
+  reconnect to. Only a connection ending (or `_proxy/remove_workspace`) deletes
+  a directory immediately.
 - `N > 0`: session activity is tracked in a sidecar marker
   (`<workspace_root>/.acp-janitor/<name>`), written on session start, session
   end, and each hourly sweep for live directories. A directory is deleted once
@@ -221,17 +224,24 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
   from then, so no directory is deleted before the proxy has observed it for at
   least `N` days.
 
-Names starting with `.` (`.carrier-sync`, `.acp-janitor`, `.tmp-*`) and
-symlinks are never deleted by a sweep and are rejected as workspace dirs.
-`_proxy/remove_workspace` also refuses a symlink target. A deleted directory's
-sync record goes with it.
+Names starting with `.` are reserved for the proxy and rejected as workspace
+dirs (`.carrier-sync`, `.acp-janitor`, `.tmp-*`). The sweep never ages out a
+dot name or a symlink, with one exception: an orphan `.tmp-<name>` (its session
+directory is gone and `<name>` is not live) **is** removed by every sweep, with
+any `workspace_autoclean_days`, including `-1`, so leftovers of a crashed proxy
+do not pile up. A symlink is refused as `config.workspace.dir` and as a
+`session/new` / `session/load` `cwd` (also when a path component below the root
+is a link, or the path resolves outside the real `workspace_root`), and
+`_proxy/remove_workspace` refuses a symlink target with an error. A deleted
+directory's sync record goes with it.
 
 When `workspace_root` is configured the proxy sets `TMPDIR`, `TMP` and `TEMP`
 for each agent to `<workspace_root>/.tmp-<session-name>/` (a sibling of the
-session dir, created with mode 0700). Temp files are isolated from the workspace
-archive and are removed when the session ends regardless of
-`workspace_autoclean_days`. Without a workspace sync dir the temp dir falls back
-to a path inside the connection's state dir, which is removed at shutdown.
+session dir, created with mode 0700) **only when the launch has a
+`config.workspace.dir`**. Temp files are isolated from the workspace archive and
+are removed when the session ends regardless of `workspace_autoclean_days`.
+Without a workspace sync dir there is no sibling: `TMPDIR` is
+`<state_dir>/<connection>/.tmp`, which is removed at shutdown.
 
 ### Dial mode
 
@@ -253,11 +263,13 @@ like a listen-mode `/acp` socket (`url`, if given, must be on the same origin;
 `_proxy/close {connection_id}` ends one. `_proxy/remove_workspace {dir}`
 deletes a session directory directly in `workspace_root` once its run ended
 (`{removed: true}`, or `{removed: false, reason: "disabled" | "in use" |
-"absent"}`); it is honoured only when the machine enabled
+"absent" | "not a directory" | "error"}`; an invalid path or a symlink is a
+JSON-RPC error); it is honoured only when the machine enabled
 [workspace clean-up](#workspace-clean-up), and never for a directory an open
-connection still uses. This method trusts the authenticated dial client
-(carrier) and removes the directory immediately, regardless of its activity
-marker's age; marker age is only checked by the hourly sweep.
+connection still uses (liveness is the only guard). This method trusts the
+authenticated dial client (carrier) and removes the directory immediately,
+also right after a run ended and its activity marker was just touched; marker
+age is only checked by the sweep.
 The control socket reconnects with
 exponential backoff (`reconnect_s` … `reconnect_max_s`, with jitter) and stops
 for good when the client refuses the token (HTTP 401/403, close 4401/4403).

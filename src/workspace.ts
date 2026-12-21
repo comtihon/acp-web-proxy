@@ -30,11 +30,12 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -77,7 +78,7 @@ export interface RestoreResult {
 /** The sync records' directory, directly in `workspace_root` (never inside a session dir). */
 export const SYNC_DIR = ".carrier-sync";
 
-const TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
+export const TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
 
 /** The launch config's `workspace`, validated; null when absent; a string on error. */
 export function parseWorkspaceSync(raw: unknown, root: string | undefined): WorkspaceSync | null | string {
@@ -90,6 +91,8 @@ export function parseWorkspaceSync(raw: unknown, root: string | undefined): Work
   if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return `config.workspace.dir must lie inside ${root}`;
   const firstComponent = rel.split(/[\\/]/)[0]!;
   if (firstComponent.startsWith(".")) return `config.workspace.dir must not use a dot-prefixed name (${firstComponent} is reserved)`;
+  const unsafe = unsafeWorkspacePath(root, w.dir);
+  if (unsafe) return unsafe;
   const url = (k: string) => {
     const v = w[k];
     if (v === undefined || v === null || v === "") return undefined;
@@ -107,6 +110,53 @@ export function parseWorkspaceSync(raw: unknown, root: string | undefined): Work
     };
   } catch (e) {
     return (e as Error).message;
+  }
+}
+
+/** A comparable form of `p`: resolved, and lower-cased on win32 (case-insensitive file system). */
+export function pathKey(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") return win32.resolve(p).toLowerCase();
+  return posix.resolve(p);
+}
+
+/**
+ * Why `dir` (inside `root`) must not be used as a session directory, or null.
+ * Refuses a symlinked session directory (or workspace dir) and any path whose
+ * deepest existing ancestor resolves outside the real `root`, so a link planted
+ * in the root can never redirect a launch, a mkdir or an upload elsewhere.
+ */
+export function unsafeWorkspacePath(root: string, dir: string): string | null {
+  const absRoot = resolve(root);
+  const absDir = resolve(dir);
+  const rel = relative(absRoot, absDir);
+  if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return null; // not inside root: callers reject it
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(absRoot);
+  } catch {
+    return null; // no root yet: nothing can be linked; mkdir creates it
+  }
+  const isLink = (p: string) => {
+    try {
+      return lstatSync(p).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  const first = join(absRoot, rel.split(/[\\/]/)[0]);
+  if (isLink(first) || isLink(absDir)) return `${dir} is a symlink; workspace directories must be real directories inside ${root}`;
+  let probe = absDir;
+  for (;;) {
+    try {
+      const real = realpathSync(probe);
+      const back = relative(realRoot, real);
+      const inside = back === "" || (back !== ".." && !back.startsWith(".." + sep) && !isAbsolute(back));
+      return inside ? null : `${dir} resolves outside ${root} (symlink)`;
+    } catch {
+      const up = dirname(probe);
+      if (up === probe) return null;
+      probe = up;
+    }
   }
 }
 
@@ -281,7 +331,7 @@ export function globToRegExp(glob: string): RegExp {
 /** `<workspace_root>/.carrier-sync/<sha256(dir) first 16 hex>.json`; null without a root. */
 export function syncRecordPath(ws: WorkspaceSync): string | null {
   if (!ws.root) return null;
-  const key = createHash("sha256").update(ws.dir).digest("hex").slice(0, 16);
+  const key = createHash("sha256").update(pathKey(ws.dir)).digest("hex").slice(0, 16);
   return join(ws.root, SYNC_DIR, `${key}.json`);
 }
 
@@ -290,7 +340,7 @@ export function readSyncRecord(ws: WorkspaceSync): SyncRecord | null {
   if (!file || !existsSync(file)) return null;
   try {
     const r = JSON.parse(readFileSync(file, "utf8")) as SyncRecord;
-    if (r.dir !== ws.dir || !r.manifest || typeof r.manifest !== "object") return null;
+    if (typeof r.dir !== "string" || pathKey(r.dir) !== pathKey(ws.dir) || !r.manifest || typeof r.manifest !== "object") return null;
     return { dir: r.dir, version: typeof r.version === "string" ? r.version : null, manifest: r.manifest };
   } catch {
     return null;

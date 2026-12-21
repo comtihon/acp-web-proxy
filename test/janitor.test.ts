@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,7 +9,7 @@ import { startServer, type ListenHandle } from "../src/server.js";
 import { startDial } from "../src/dial.js";
 import { silentLogger } from "../src/log.js";
 import { DAY_MS, MARKER_DIR, STARTUP_GRACE_MS, WorkspaceJanitor, sessionDirName } from "../src/janitor.js";
-import { buildManifest, syncRecordPath, writeSyncRecord } from "../src/workspace.js";
+import { buildManifest, pathKey, syncRecordPath, writeSyncRecord } from "../src/workspace.js";
 
 const FAKE = resolve(__dirname, "fixtures/fake-agent.mjs");
 const SLOW_HOOK = resolve(__dirname, "fixtures/slow-hook.mjs");
@@ -192,13 +192,35 @@ describe("workspace sweep", () => {
     expect(existsSync(dir)).toBe(true); // kept because marker is recent
   });
 
-  it("removes a symlink in the root without touching its target", async () => {
+  it("skips a symlink in the root: the link stays and its target is untouched", async () => {
     const root = newRoot();
     const target = sessionDir(newRoot(), "outside", 30);
     const link = join(root, "run-link");
     symlinkSync(target, link, "junction");
     await janitor(root, 0).sweep();
+    expect(lstatSync(link).isSymbolicLink()).toBe(true); // the sweep leaves the link itself alone
     expect(existsSync(join(target, "work.txt"))).toBe(true);
+  });
+
+  it("with -1 still removes orphan .tmp-* dirs of vanished sessions, but never a live one or a session dir", async () => {
+    const root = newRoot();
+    const kept = sessionDir(root, "run-keep", 400);
+    for (const n of [".tmp-run-gone", ".tmp-run-live", ".tmp-run-keep"]) {
+      mkdirSync(join(root, n), { recursive: true });
+      writeFileSync(join(root, n, "t.bin"), "x");
+    }
+    await janitor(root, -1, ["run-live"]).sweep();
+    expect(existsSync(join(root, ".tmp-run-gone"))).toBe(false);
+    expect(existsSync(join(root, ".tmp-run-live"))).toBe(true); // live
+    expect(existsSync(join(root, ".tmp-run-keep"))).toBe(true); // its session dir still exists
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  it("with -1 start() sweeps orphan .tmp-* dirs at startup", async () => {
+    const root = newRoot();
+    mkdirSync(join(root, ".tmp-crashed"), { recursive: true });
+    janitor(root, -1).start();
+    await until(() => !existsSync(join(root, ".tmp-crashed")));
   });
 
   it("deletes nothing with -1, and every old-marker directory that is not live with 0", async () => {
@@ -224,20 +246,19 @@ describe("workspace sweep", () => {
     await until(() => !existsSync(old));
   });
 
-  it("aborts removal when dir is live at lock-time (TOCTOU protection)", async () => {
-    // The liveness check inside doRemove() (under the per-name lock) catches connections
-    // that called sessionDirs.add() after the sweep's snapshot but before the lock was
-    // acquired.  We verify this without depending on exact call counts: the injectable
-    // rm is never called when the dir is always live.
+  it("aborts removal when dir becomes live after the sweep snapshot (TOCTOU protection)", async () => {
+    // The sweep's snapshot says "not live"; by the time doRemove() holds the lock the
+    // connection has registered the dir, so only doRemove's own check can stop the rm.
     const root = newRoot();
     sessionDirWithMarker(root, "run-1", 10);
     writeFileSync(join(root, "run-1", "data.txt"), "important");
     let rmCalled = false;
     const neverRm = async () => { rmCalled = true; };
-    // live() always returns "run-1" → doRemove will abort without calling rm.
-    const j = new WorkspaceJanitor(root, 7, () => new Set(["run-1"]), silentLogger, Date.now, neverRm);
+    let calls = 0;
+    const j = new WorkspaceJanitor(root, 7, () => new Set(++calls === 1 ? [] : ["run-1"]), silentLogger, Date.now, neverRm);
     handles.push({ close: () => j.close() });
     await j.sweep();
+    expect(calls).toBeGreaterThanOrEqual(2); // snapshot + the lock-time check
     expect(rmCalled).toBe(false);
     expect(existsSync(join(root, "run-1"))).toBe(true); // dir was kept
     expect(existsSync(join(root, "run-1", "data.txt"))).toBe(true); // data preserved
@@ -265,13 +286,14 @@ describe("workspace removal on request", () => {
     expect(await janitor(root, 7).remove(join(root, "run-2"))).toEqual({ removed: false, reason: "absent" });
   });
 
-  it("refuses a recently-used directory (marker touched within 10 minutes)", async () => {
+  it("removes a directory right after its run ended, although its marker was just touched", async () => {
     const root = newRoot();
-    // sessionDirWithMarker creates a fresh marker (age=0 → touched now).
+    // Fresh marker (age=0): carrier removes right after the run, when the marker is brand new.
     const dir = sessionDirWithMarker(root, "run-1", 0);
     const result = await janitor(root, 7).remove(dir);
-    expect(result).toEqual({ removed: false, reason: "recently used" });
-    expect(existsSync(dir)).toBe(true); // dir was not deleted
+    expect(result).toEqual({ removed: true });
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(join(root, MARKER_DIR, "run-1"))).toBe(false);
   });
 
   it("refuses the root, paths outside it, nested paths and dot names", async () => {
@@ -569,8 +591,6 @@ describe("_proxy/remove_workspace (dial mode)", () => {
 
   it("removes a finished run's directory and refuses a path outside the workspace", async () => {
     const root = newRoot();
-    // Use a 1-day-old marker so the janitor sweep does not overwrite it with a
-    // fresh one (which would trigger the recently-used protection).
     const dir = sessionDirWithMarker(root, "run-1", 1);
     const request = await carrier(root, 7);
     expect((await request(1, { dir })).result).toEqual({ removed: true });
@@ -590,56 +610,157 @@ describe("_proxy/remove_workspace (dial mode)", () => {
 });
 
 describe("launch abort when connection is shut down during prepare hook", () => {
-  it("does not spawn the agent and does not mark dirs live when connection closes during the prepare hook", async () => {
-    // Scenario: idle timeout fires while a slow prepare hook is running.
-    // After the hook finishes launch() must check this.closed and abort.
+  it("answers the launch with an error, spawns no agent, and shutdown waits for the launch", async () => {
     const root = newRoot();
     const wsDir = join(root, "run-1");
-    mkdirSync(wsDir, { recursive: true });
     const signalFile = join(root, "hook-started");
-
-    const h = await startServer(normalizeConfig({
-      listen: { host: "127.0.0.1", port: 0, path: "/acp" },
-      tokens: [TOKEN],
-      state_dir: mkdtempSync(join(tmpdir(), "acpwp-")),
-      idle_timeout_s: 0.05, // 50 ms — fires well before the hook finishes
+    const spawnedFile = join(root, "agent-spawned");
+    const h = await serve(cfg({
+      workspace_root: root,
+      workspace_autoclean_days: 7,
       agents: {
         fake: {
-          command: [process.execPath, FAKE],
+          // Records that it was started; stays alive until killed.
+          command: [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(spawnedFile)},"x");setInterval(()=>{},1000)`],
           hooks: { prepare: [process.execPath, SLOW_HOOK, signalFile] },
         },
       },
-      workspace_root: root,
-      workspace_autoclean_days: 7,
-    }), silentLogger);
-    handles.push(h);
-
-    const ws = new WebSocket(`ws://127.0.0.1:${h.port}/acp`, {
-      headers: { authorization: `Bearer ${TOKEN}` },
-    });
-    await new Promise<void>((r, j) => { ws.once("open", () => r()); ws.once("error", j); });
-    handles.push({ close: () => { ws.close(); return Promise.resolve(); } });
-
-    // Send launch (hook will sleep 2 s) then immediately detach — idle timer will fire.
-    ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "_proxy/launch",
-      params: { config: { workspace: { dir: wsDir } } } }));
-
-    // Wait for the hook to signal that it started.
-    await until(() => existsSync(signalFile));
-
-    // Detach the socket so the idle timer fires (50 ms).
-    ws.close();
-
-    // Wait until the connection is fully released.
-    await until(() => {
-      const conns = [...h.registry.connections.values()];
-      return conns.length === 0 || conns.every((c) => c.isReleased);
-    }, 5000);
-
-    // No connection should have an agent running, and the dir must not be live.
-    const conns = [...h.registry.connections.values()];
-    expect(conns.every((c) => c.isClosed)).toBe(true);
+    }));
+    const c = await client(h.port);
+    const launch = c.call("_proxy/launch", { config: { workspace: { dir: wsDir } } });
+    await until(() => existsSync(signalFile)); // the prepare hook (2 s) is running
+    const conn = [...h.registry.connections.values()][0];
+    const down = conn.shutdown("test");
+    // shutdown() waits for the launch in flight: the dir stays live and the connection unreleased.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(conn.isReleased).toBe(false);
+    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(true);
+    const res = await launch;
+    expect(String((res.error as { message?: string } | undefined)?.message)).toMatch(/shut down/);
+    await down;
+    expect(conn.isReleased).toBe(true);
     expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(false);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(existsSync(spawnedFile)).toBe(false); // no agent was ever spawned
+  });
+});
+
+describe("shutdown", () => {
+  it("keeps the dir live while the shutdown hook runs", async () => {
+    const root = newRoot();
+    const signalFile = join(root, "shutdown-hook-started");
+    const h = await serve(cfg({
+      workspace_root: root,
+      workspace_autoclean_days: 0,
+      agents: { fake: { command: [process.execPath, FAKE], hooks: { shutdown: [process.execPath, SLOW_HOOK, signalFile] } } },
+    }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch", { config: { workspace: { dir: join(root, "run-1") } } });
+    const conn = [...h.registry.connections.values()][0];
+    const down = conn.shutdown("test");
+    await until(() => existsSync(signalFile)); // slow shutdown hook (2 s) is running
+    expect(conn.isClosed).toBe(true);
+    expect(conn.isReleased).toBe(false);
+    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(true);
+    await h.registry.janitor!.sweep(); // days=0 would delete it if it were not live
+    expect(existsSync(join(root, "run-1"))).toBe(true);
+    await down;
+    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(false);
+  });
+
+  it("kills the agent even when a workspace upload hangs", async () => {
+    const root = newRoot();
+    const dir = join(root, "run-1");
+    const sockets = new Set<import("node:net").Socket>();
+    const storage = (await import("node:http")).createServer(() => { /* never answers */ });
+    storage.on("connection", (s) => sockets.add(s));
+    await new Promise<void>((r) => storage.listen(0, "127.0.0.1", () => r()));
+    const url = `http://127.0.0.1:${(storage.address() as { port: number }).port}/up`;
+    handles.push({ close: () => new Promise<void>((r) => { for (const s of sockets) s.destroy(); storage.close(() => r()); }) });
+    const h = await serve(cfg({ workspace_root: root }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch", { config: { workspace: { dir, upload_url: url } } });
+    const status = await c.call("_proxy/status");
+    const pid = (status.result as { pid: number }).pid;
+    await c.call("session/new", { cwd: dir, mcpServers: [] });
+    writeFileSync(join(dir, "changed.txt"), "x");
+    // The turn's end is held behind the upload, which never completes.
+    void c.call("session/prompt", { sessionId: "s1", prompt: [{ type: "text", text: "hi" }] }).catch(() => {});
+    await until(() => sockets.size > 0);
+    const conn = [...h.registry.connections.values()][0];
+    const down = conn.shutdown("test");
+    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    await until(() => !alive(), 4000);
+    for (const sock of sockets) sock.destroy(); // let the held flush finish
+    await down;
+  });
+});
+
+describe("agent that is gone when the frame is sent", () => {
+  it("answers the request with 'agent not running' instead of leaving the client waiting", async () => {
+    const root = newRoot();
+    const h = await serve(cfg({ workspace_root: root }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    const conn = [...h.registry.connections.values()][0];
+    (conn as unknown as { agent: { send: () => boolean } }).agent.send = () => false;
+    const res = await c.call("session/prompt", { sessionId: "s1", prompt: [] });
+    expect((res.error as { code?: number; message?: string }).code).toBe(-32603);
+    expect((res.error as { message?: string }).message).toBe("agent not running");
+  });
+});
+
+describe("symlinks as workspace dirs", () => {
+  it("refuses config.workspace.dir that is a symlink out of the root and leaves the target untouched", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 0);
+    symlinkSync(target, join(root, "run-link"), "junction");
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 0 }));
+    const c = await client(h.port);
+    const res = await c.call("_proxy/launch", { config: { workspace: { dir: join(root, "run-link") } } });
+    expect(String((res.error as { message?: string } | undefined)?.message)).toMatch(/symlink/);
+    expect(h.registry.liveWorkspaceDirs().size).toBe(0);
+    expect(readdirSync(target)).toEqual(["work.txt"]);
+  });
+
+  it("refuses a workspace dir below a symlink in the root and creates nothing in the target", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 0);
+    symlinkSync(target, join(root, "run-link"), "junction");
+    const h = await serve(cfg({ workspace_root: root }));
+    const c = await client(h.port);
+    const res = await c.call("_proxy/launch", { config: { workspace: { dir: join(root, "run-link", "repo") } } });
+    expect(res.error).toBeTruthy();
+    expect(readdirSync(target)).toEqual(["work.txt"]);
+  });
+
+  it("refuses a session/new cwd that is a symlink and does not forward it to the agent", async () => {
+    const root = newRoot();
+    const target = sessionDir(newRoot(), "outside", 0);
+    symlinkSync(target, join(root, "run-link"), "junction");
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 0 }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    const res = await c.call("session/new", { cwd: join(root, "run-link", "repo"), mcpServers: [] });
+    expect(String((res.error as { message?: string } | undefined)?.message)).toMatch(/refused/);
+    expect(h.registry.liveWorkspaceDirs().size).toBe(0);
+    expect(readdirSync(target)).toEqual(["work.txt"]);
+  });
+});
+
+describe("pathKey / sync record paths", () => {
+  it("treats differently spelled win32 paths as the same dir", () => {
+    expect(pathKey("C:/ws/run-1", "win32")).toBe(pathKey("c:\\ws\\run-1", "win32"));
+    expect(pathKey("C:/ws/a/../run-1", "win32")).toBe(pathKey("c:\\ws\\run-1\\", "win32"));
+    expect(pathKey("/ws/a/../run-1", "linux")).toBe(pathKey("/ws/run-1", "linux"));
+    expect(pathKey("/ws/Run-1", "linux")).not.toBe(pathKey("/ws/run-1", "linux"));
+  });
+
+  it("uses one sync record file for every spelling of the dir", () => {
+    const root = newRoot();
+    const a = syncRecordPath({ dir: join(root, "run-1"), root });
+    const b = syncRecordPath({ dir: `${root}/x/../run-1`, root });
+    expect(a).toBe(b);
   });
 });
 
@@ -663,11 +784,15 @@ describe("per-session temp dir (TMPDIR)", () => {
 
   it("creates .tmp in stateDir when workspace_root is set but no workspace sync dir", async () => {
     const root = newRoot();
-    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
+    const c0 = cfg({ workspace_root: root, workspace_autoclean_days: 7 });
+    const h = await serve(c0);
     const c = await client(h.port);
-    await c.call("_proxy/launch");
-    // Agent launched; we just verify it's running (stateDir/.tmp not directly observable).
-    const status = await c.call("_proxy/status");
-    expect(status.result).toMatchObject({ running: true });
+    const launched = await c.call("_proxy/launch");
+    const id = (launched.result as { connection_id: string }).connection_id;
+    const expected = join(c0.state_dir, id, ".tmp");
+    const init = await c.call("initialize", { protocolVersion: 1, capabilities: {} });
+    expect((init.result as { agentInfo: { tmpdir: string | null } }).agentInfo.tmpdir).toBe(expected);
+    expect(existsSync(expected)).toBe(true);
+    expect(readdirSync(root).filter((n) => n.startsWith(".tmp-"))).toEqual([]); // no sibling without a sync dir
   });
 });

@@ -12,7 +12,8 @@
  * `workspace_autoclean_days` in the config:
  *
  *   -1   never delete session dirs (the default); per-session TMPDIR siblings
- *        (.tmp-<name>) are still removed when the session ends.
+ *        (.tmp-<name>) are still removed when the session ends, and orphan ones
+ *        are swept.
  *    0   delete a directory as soon as the last connection using it ends.
  *        The startup sweep uses a 1-hour grace so a restarted proxy does not
  *        immediately delete directories a dial client is about to reconnect to.
@@ -47,10 +48,10 @@
  * arriving during the rm waits via awaitRemoval() and gets a fresh empty dir.
  */
 
-import { lstat, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Logger } from "./log.js";
-import { SYNC_DIR, syncRecordPath } from "./workspace.js";
+import { SYNC_DIR, pathKey, syncRecordPath } from "./workspace.js";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -67,9 +68,6 @@ export const STARTUP_GRACE_MS = 60 * 60 * 1000; // 1 hour
  * kept.  One file per session dir, its mtime = time of last recorded activity.
  */
 export const MARKER_DIR = ".acp-janitor";
-
-/** How recently a marker must have been touched for remove() to refuse the dir. */
-const RECENTLY_USED_MS = 10 * 60 * 1000; // 10 minutes
 
 /**
  * Normalise a session directory name for consistent comparison.
@@ -97,7 +95,7 @@ export function sessionDirName(root: string, path: string): string | null {
 
 export type RemoveResult =
   | { removed: true }
-  | { removed: false; reason: "disabled" | "in use" | "absent" | "not a directory" | "error" | "recently used" };
+  | { removed: false; reason: "disabled" | "in use" | "absent" | "not a directory" | "error" };
 
 /** Injectable rm function signature (matches node:fs/promises rm). */
 type RmFn = (path: string, options?: { recursive?: boolean; force?: boolean }) => Promise<void>;
@@ -131,9 +129,9 @@ export class WorkspaceJanitor {
     return this.days >= 0;
   }
 
-  /** Sweep now and then every hour, when enabled. */
+  /** Sweep now and then every hour (with -1 only orphaned `.tmp-*` dirs are swept). */
   start(): void {
-    if (!this.enabled || this.timer) return;
+    if (this.timer) return;
     void this.sweep().catch((err) => this.log.warn("workspace sweep failed", { root: this.root, err: String(err) }));
     this.timer = setInterval(() => {
       void this.sweep().catch((err) => this.log.warn("workspace sweep failed", { root: this.root, err: String(err) }));
@@ -199,7 +197,6 @@ export class WorkspaceJanitor {
 
   /** Delete every session directory that is not live and whose time is up; one sweep at a time. */
   sweep(): Promise<void> {
-    if (!this.enabled) return Promise.resolve();
     if (!this.sweeping) {
       this.sweeping = this.sweepOnce().finally(() => {
         this.sweeping = null;
@@ -219,7 +216,8 @@ export class WorkspaceJanitor {
     const live = this.live();
     const maxAge = this.days * DAY_MS;
 
-    for (const e of entries) {
+    // With -1 session dirs are never aged out; only the orphan .tmp-* pass below runs.
+    for (const e of this.enabled ? entries : []) {
       if (!e.isDirectory() || e.name.startsWith(".")) continue;
       const name = this.caseFold(e.name);
 
@@ -287,6 +285,7 @@ export class WorkspaceJanitor {
 
     // Prune orphaned markers whose session directory no longer exists.
     // This keeps .acp-janitor/ from growing unboundedly.
+    if (!this.enabled) return;
     try {
       const markerFiles = await readdir(join(this.root, MARKER_DIR));
       const dirNames = new Set(entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => this.caseFold(e.name)));
@@ -303,14 +302,16 @@ export class WorkspaceJanitor {
   /**
    * Remove one session directory on request (carrier, when its run ended).
    * `dir` must be a direct child of `workspace_root`; a live one is kept.
-   * A directory whose marker was touched in the last 10 minutes is also kept
-   * (reason "recently used") to protect against removing a dir a run is about
-   * to resume.
+   * Liveness (the live set, re-checked under the per-name lock) is the only
+   * guard: the caller removes right after its run ended, when the activity
+   * marker was just touched, so marker age is deliberately not consulted.
    *
    * Security note: this method is called by the authenticated dial client
    * (carrier) via `_proxy/remove_workspace` and trusts that the caller knows
-   * the run ended.  It removes the directory immediately without checking the
-   * activity marker age; the hourly sweep is what checks marker age.
+   * the run ended.  The hourly sweep is what checks marker age.
+   *
+   * Resolves `{removed: false, reason}` with reason `disabled`, `in use`,
+   * `absent`, `not a directory` or `error`; throws for an invalid path or a symlink.
    */
   async remove(dir: string): Promise<RemoveResult> {
     if (typeof dir !== "string" || !isAbsolute(dir)) throw new Error("dir must be an absolute path");
@@ -331,16 +332,6 @@ export class WorkspaceJanitor {
       await this.removeName(name, "absent, clean up");
       return { removed: false, reason: "absent" };
     }
-
-    // Refuse if the dir was recently used (marker touched within 10 minutes).
-    // This protects against carrier removing a dir a session is about to resume.
-    // Only checked when the dir actually exists; absent dirs always clean up.
-    try {
-      const markerMtime = (await lstat(this.markerFile(name))).mtimeMs;
-      if (this.now() - markerMtime < RECENTLY_USED_MS) {
-        return { removed: false, reason: "recently used" };
-      }
-    } catch { /* no marker → no recent activity, proceed */ }
 
     // Refuse symlinks — never follow them, and never delete their targets.
     if (st.isSymbolicLink()) {
@@ -480,34 +471,12 @@ export class WorkspaceJanitor {
   }
 
   /**
-   * Remove the sync record for `name`.  On win32 the record may have been
-   * written with the original-case path while `name` is case-folded; we scan
-   * the sync dir and match by the `dir` field (case-insensitive) to find it.
+   * Remove the sync record for `name`.  The record file name is derived from the
+   * resolved (win32: lower-cased) path, so every spelling of the dir finds it.
    */
   private async removeSyncRecord(name: string): Promise<void> {
-    const syncDirPath = join(this.root, SYNC_DIR);
-    if (process.platform === "win32") {
-      const targetDir = join(this.root, name).toLowerCase();
-      try {
-        const files = await readdir(syncDirPath);
-        await Promise.all(
-          files
-            .filter((f) => f.endsWith(".json"))
-            .map(async (f) => {
-              const fp = join(syncDirPath, f);
-              try {
-                const rec = JSON.parse(await readFile(fp, "utf8")) as { dir?: unknown };
-                if (typeof rec.dir === "string" && rec.dir.toLowerCase() === targetDir) {
-                  await rm(fp, { force: true }).catch(() => {});
-                }
-              } catch { /* corrupted or concurrent delete */ }
-            }),
-        );
-      } catch { /* SYNC_DIR does not exist */ }
-      return;
-    }
     const file = syncRecordPath({ dir: join(this.root, name), root: this.root });
-    if (!file || (!file.startsWith(syncDirPath + sep) && !file.startsWith(syncDirPath + "/"))) return;
+    if (!file || pathKey(join(file, "..")) !== pathKey(join(this.root, SYNC_DIR))) return;
     await rm(file, { force: true }).catch(() => {});
   }
 }

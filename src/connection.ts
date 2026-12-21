@@ -35,6 +35,8 @@ import {
   parseWorkspaceSync,
   persistWorkspace,
   restoreWorkspace,
+  TRANSFER_TIMEOUT_MS,
+  unsafeWorkspacePath,
   writeSyncRecord,
   type Manifest,
   type RestoreResult,
@@ -86,6 +88,8 @@ export class Connection {
   onClose: (() => void) | null = null;
   /** Session directories (direct children of `workspace_root`) this connection works in. */
   private sessionDirs = new Set<string>();
+  /** The launch in flight, if any; shutdown() waits for it so no agent is spawned after the kill. */
+  private launching: Promise<string | null> | null = null;
 
   constructor(
     private cfg: ProxyConfig,
@@ -196,6 +200,20 @@ export class Connection {
     this.emit(JSON.stringify({ jsonrpc: "2.0", method, params }));
   }
 
+  /** `flushed()`, but gives up after TRANSFER_TIMEOUT_MS so a hung upload cannot block shutdown forever. */
+  private async flushedBounded(): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((r) => {
+      timer = setTimeout(r, TRANSFER_TIMEOUT_MS);
+      timer.unref();
+    });
+    try {
+      await Promise.race([this.flushed(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Resolves once everything queued so far reached the outbox. */
   flushed(): Promise<void> {
     return this.outbound;
@@ -238,9 +256,21 @@ export class Connection {
       if (msg.id !== undefined && msg.method) this.respondError(msg.id, -32603, "agent process has exited", this.exitInfo());
       return;
     }
+    const wsErr = await this.ensureWorkspace(msg);
+    if (wsErr) {
+      if (msg.id !== undefined && msg.method) this.respondError(msg.id, -32603, wsErr);
+      return;
+    }
     if (msg.method && msg.id !== undefined && msg.id !== null) this.pending.set(idKey(msg.id), msg.method);
-    const policed = await this.applyPolicy(msg);
-    this.agent!.send((await this.applyBroker(policed ? (JSON.parse(policed) as JsonRpc) : msg)) ?? policed ?? text);
+    const policed = this.applyPolicy(msg);
+    const sent = this.agent!.send((await this.applyBroker(policed ? (JSON.parse(policed) as JsonRpc) : msg)) ?? policed ?? text);
+    if (!sent) {
+      // The agent exited meanwhile: nobody will answer, so do not leave the client waiting.
+      if (msg.method && msg.id !== undefined && msg.id !== null) {
+        this.pending.delete(idKey(msg.id));
+        this.respondError(msg.id, -32603, "agent not running", this.exitInfo());
+      }
+    }
   }
 
   /** session/new|load with carrier broker URLs routed through the identity forwarder. */
@@ -271,21 +301,31 @@ export class Connection {
     }
   }
 
-  /** Create a session's working directory when it lies in the runner workspace. */
-  private async ensureWorkspace(msg: JsonRpc): Promise<void> {
+  /**
+   * Create a session's working directory when it lies in the runner workspace.
+   * Returns an error message when the directory must not be used (a symlink, or
+   * a path that leads out of the root), null otherwise.
+   */
+  private async ensureWorkspace(msg: JsonRpc): Promise<string | null> {
     const root = this.cfg.workspace_root;
-    if (!root || (msg.method !== "session/new" && msg.method !== "session/load")) return;
+    if (!root || (msg.method !== "session/new" && msg.method !== "session/load")) return null;
     const cwd = (msg.params as { cwd?: unknown } | undefined)?.cwd;
-    if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
+    if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
     const rel = relative(resolve(root), resolve(cwd));
-    if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return;
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return null;
     // Dot-prefixed names (.acp-janitor, .carrier-sync, .tmp-*) are reserved for the proxy.
-    if (rel.split(/[\\/]/)[0]?.startsWith(".")) return;
+    if (rel.split(/[\\/]/)[0]?.startsWith(".")) return null;
+    // Refuse a symlinked session dir before it is marked live or created.
+    const unsafe = unsafeWorkspacePath(root, cwd);
+    if (unsafe) {
+      this.log.warn("session cwd refused", { connection: this.id, cwd, reason: unsafe });
+      return `session cwd refused: ${unsafe}`;
+    }
     // useDir marks this connection live synchronously before we await the lock,
     // so the liveness check in doRemove() sees us and skips the removal.
     const name = this.useDir(cwd);
     if (name && this.janitor) await this.janitor.awaitRemoval(name);
-    if (this.closed) return; // connection shut down while waiting for removal
+    if (this.closed) return null; // connection shut down while waiting for removal
     try {
       if (!existsSync(cwd) && msg.method === "session/load") {
         this.log.warn("session/load cwd no longer exists (may have been cleaned up); creating empty", { connection: this.id, cwd });
@@ -294,11 +334,11 @@ export class Connection {
     } catch (err) {
       this.log.warn("could not create session directory", { connection: this.id, cwd, err: String(err) });
     }
+    return null;
   }
 
   /** The frame to send instead of the client's, when policy changes it. */
-  private async applyPolicy(msg: JsonRpc): Promise<string | null> {
-    await this.ensureWorkspace(msg);
+  private applyPolicy(msg: JsonRpc): string | null {
     if (this.cfg.policy.allow_stdio_mcp) return null;
     if (msg.method !== "session/new" && msg.method !== "session/load") return null;
     const params = msg.params as { mcpServers?: Array<Record<string, unknown>> } | undefined;
@@ -342,7 +382,7 @@ export class Connection {
         return;
       case "_proxy/shutdown":
         this.respond(msg.id, {});
-        await this.flushed();
+        await this.flushedBounded();
         await this.shutdown("client request");
         return;
       default:
@@ -352,8 +392,17 @@ export class Connection {
 
   // ── agent lifecycle ──────────────────────────────────────────────────────
 
-  /** Start the agent; returns an error message or null. */
-  private async launch(params: Record<string, unknown>): Promise<string | null> {
+  /** Start the agent; returns an error message or null. The promise is tracked so shutdown() can await it. */
+  private launch(params: Record<string, unknown>): Promise<string | null> {
+    const p = this.doLaunch(params);
+    this.launching = p;
+    void p.then(() => undefined, () => undefined).then(() => {
+      if (this.launching === p) this.launching = null;
+    });
+    return p;
+  }
+
+  private async doLaunch(params: Record<string, unknown>): Promise<string | null> {
     const name = (params.agent as string | undefined) ?? this.cfg.default_agent;
     const spec: AgentSpec | undefined = this.cfg.agents[name];
     if (!spec) return `unknown agent '${name}' (available: ${Object.keys(this.cfg.agents).join(", ")})`;
@@ -463,6 +512,7 @@ export class Connection {
       // git asks the proxy for credentials; the file is filled at session/new.
       Object.assign(env, gitCredentialEnv(join(this.stateDir, GIT_CREDENTIALS_FILE), env));
     }
+    if (this.closed) return "connection was shut down";
     this.log.info("launching agent", { connection: this.id, agent: name, command: command[0] });
     const agent = new AgentProcess({ command, env, cwd });
     this.agent = agent;
@@ -552,10 +602,18 @@ export class Connection {
     this.log.info("shutting down connection", { connection: this.id, reason });
     const spec = this.agentName ? this.cfg.agents[this.agentName] : undefined;
     try {
-      // Flush any queued frames (e.g. the workspace upload notification) before
-      // killing the agent so the client receives them on the same socket.
-      await this.flushed();
-      if (this.agent) await this.agent.kill();
+      // A launch in flight sees `closed` and aborts before spawning; wait for it so
+      // nothing is started after the kill and the dir stays live until it is done.
+      await this.launching?.catch(() => undefined);
+      // Kill first: a hung upload must not keep the agent alive. Queued frames
+      // (e.g. the workspace upload notification) still reach the outbox; the wait
+      // for them is bounded.
+      try {
+        if (this.agent) await this.agent.kill();
+      } catch (err) {
+        this.log.warn("could not kill agent", { connection: this.id, err: String(err) });
+      }
+      await this.flushedBounded();
       if (spec?.hooks?.shutdown) {
         const res = await runHook(spec.hooks.shutdown, JSON.stringify({ reason }), this.hookEnv);
         if (res.code !== 0) this.log.error("shutdown hook failed", { connection: this.id, stderr: res.stderr.slice(-2000) });

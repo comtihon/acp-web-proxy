@@ -212,19 +212,8 @@ function synced(ws: WorkspaceSync, version: string | null, outcome: RestoreOutco
 
 /** Walk `dir`: regular files and symlinks (not followed), minus `exclude` matches. */
 export function buildManifest(dir: string, exclude: string[] = []): Manifest {
-  // Patterns starting with "./" are anchored to the workspace top level: only the first
-  // path component is compared (the rest of the path is implicitly included under it).
-  // This prevents a pattern like "./.tmp" from accidentally excluding nested dirs named
-  // ".tmp" deep inside a user project.  Unanchored patterns (without "./") still match
-  // any component, consistent with existing behaviour.
-  const matchers = exclude.map((e) => ({ re: globToRegExp(e), anchored: e.startsWith("./") }));
-  const excluded = (rel: string) => matchers.some(({ re, anchored }) => {
-    if (anchored) {
-      // Top-level only: check the first path component (excludes the dir and all its contents).
-      return re.test(rel.split("/")[0]);
-    }
-    return re.test(rel) || rel.split("/").some((part) => re.test(part));
-  });
+  const matchers = exclude.map((e) => globToRegExp(e));
+  const excluded = (rel: string) => matchers.some((re) => re.test(rel) || rel.split("/").some((part) => re.test(part)));
   const out: Manifest = {};
   const walk = (abs: string, rel: string) => {
     let names: string[];
@@ -291,7 +280,10 @@ export function globToRegExp(glob: string): RegExp {
 /** `<workspace_root>/.carrier-sync/<sha256(dir) first 16 hex>.json`; null without a root. */
 export function syncRecordPath(ws: WorkspaceSync): string | null {
   if (!ws.root) return null;
-  const key = createHash("sha256").update(ws.dir).digest("hex").slice(0, 16);
+  // On win32 the filesystem is case-insensitive; normalise to lowercase so that
+  // the hash is consistent regardless of which casing the caller used.
+  const dirKey = process.platform === "win32" ? ws.dir.toLowerCase() : ws.dir;
+  const key = createHash("sha256").update(dirKey).digest("hex").slice(0, 16);
   return join(ws.root, SYNC_DIR, `${key}.json`);
 }
 
@@ -311,6 +303,9 @@ export function readSyncRecord(ws: WorkspaceSync): SyncRecord | null {
 export function writeSyncRecord(ws: WorkspaceSync, record: SyncRecord): void {
   const file = syncRecordPath(ws);
   if (!file) return;
+  // Skip if the dir was removed between the upload and this write; don't recreate
+  // a record for a dir that the janitor just cleaned up.
+  if (!existsSync(ws.dir)) return;
   mkdirSync(join(ws.root!, SYNC_DIR), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(record));

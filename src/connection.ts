@@ -23,7 +23,7 @@
  * directory is restored before the agent starts and uploaded after every turn.
  */
 
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentSpec, ProxyConfig } from "./config.js";
@@ -115,7 +115,6 @@ export class Connection {
     const name = this.cfg.workspace_root ? sessionDirName(this.cfg.workspace_root, dir) : null;
     if (name) {
       this.sessionDirs.add(name);
-      // Touch the activity marker so the janitor's rename-recheck sees us.
       if (this.janitor) void this.janitor.markLive(name).catch(() => {});
     }
     return name;
@@ -279,10 +278,13 @@ export class Connection {
     const rel = relative(resolve(root), resolve(cwd));
     if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return;
     // useDir marks this connection live synchronously before we await the lock,
-    // so the janitor's post-rename liveness recheck sees us.
+    // so the liveness check in doRemove() sees us and skips the removal.
     const name = this.useDir(cwd);
     if (name && this.janitor) await this.janitor.awaitRemoval(name);
     try {
+      if (!existsSync(cwd) && msg.method === "session/load") {
+        this.log.warn("session/load cwd no longer exists (may have been cleaned up); creating empty", { connection: this.id, cwd });
+      }
       mkdirSync(cwd, { recursive: true });
     } catch (err) {
       this.log.warn("could not create session directory", { connection: this.id, cwd, err: String(err) });
@@ -377,37 +379,35 @@ export class Connection {
 
     const ws = parseWorkspaceSync((launchConfig as Record<string, unknown>).workspace, this.cfg.workspace_root);
     if (typeof ws === "string") return ws;
-    // Inject ./.tmp (anchored to workspace top level) into the exclude list so the
-    // per-session temp dir is never archived.  The "./" prefix tells buildManifest
-    // and tar to anchor the pattern to the workspace root, so nested dirs named .tmp
-    // inside user projects are not affected.
-    const wsEffective = ws ? { ...ws, exclude: [...(ws.exclude ?? []), "./.tmp"] } : null;
-    if (wsEffective) {
+    if (ws) {
       // useDir marks this connection live synchronously before the lock await,
       // so the liveness check in doRemove() sees us and skips the removal.
-      const wsName = this.useDir(wsEffective.dir);
+      const wsName = this.useDir(ws.dir);
       if (wsName && this.janitor) await this.janitor.awaitRemoval(wsName);
       try {
-        this.restored = await restoreWorkspace(wsEffective, this.stateDir);
+        this.restored = await restoreWorkspace(ws, this.stateDir);
       } catch (e) {
-        this.log.error("workspace restore failed", { connection: this.id, dir: wsEffective.dir, err: String(e) });
+        this.log.error("workspace restore failed", { connection: this.id, dir: ws.dir, err: String(e) });
         return `workspace restore failed: ${(e as Error).message}`;
       }
-      this.workspace = wsEffective;
+      this.workspace = ws;
       this.baseline = this.restored.baseline;
-      this.log.info("workspace ready", { connection: this.id, dir: wsEffective.dir, restore: this.restored.outcome, files: this.restored.files });
+      this.log.info("workspace ready", { connection: this.id, dir: ws.dir, restore: this.restored.outcome, files: this.restored.files });
     }
 
-    // Per-session temp dir: set TMPDIR/TMP/TEMP so agent temp files land inside the
-    // workspace and are removed with it on clean-up.  Setting this before the prepare
+    // Per-session temp dir: set TMPDIR/TMP/TEMP to a sibling of the session dir
+    // (<workspace_root>/.tmp-<name>/) so agent temp files are removed with the session
+    // and never archived as part of the workspace.  Setting this before the prepare
     // hook runs ensures hooks also get the redirected temp dir.
-    // With -1 (no clean-up) the .tmp dir is still created but never automatically
-    // removed; recommend N>0 when TMPDIR relocation is used.
-    // Note: when no workspace sync is configured, .tmp is under stateDir and is
-    // removed at connection shutdown; contents may be lost on a proxy crash.
+    // With -1 (no clean-up) the sibling is created but never automatically removed;
+    // recommend N>0 when TMPDIR relocation is used.
+    // Fallback when no workspace sync dir is known: use stateDir/.tmp (removed at
+    // connection shutdown; contents may be lost on a proxy crash).
     if (this.cfg.workspace_root) {
-      const tmpBase = wsEffective ? wsEffective.dir : this.stateDir;
-      const sessionTmp = join(tmpBase, ".tmp");
+      const wsName = ws ? sessionDirName(this.cfg.workspace_root, ws.dir) : null;
+      const sessionTmp = wsName
+        ? join(this.cfg.workspace_root, `.tmp-${wsName}`)
+        : join(this.stateDir, ".tmp");
       try {
         mkdirSync(sessionTmp, { recursive: true, mode: 0o700 });
       } catch {
@@ -538,21 +538,27 @@ export class Connection {
     this.closed = true;
     this.clearIdle();
     this.log.info("shutting down connection", { connection: this.id, reason });
+    // Flush any queued frames (e.g. the workspace upload notification) before
+    // killing the agent so the client receives them on the same socket.
+    await this.flushed();
     const spec = this.agentName ? this.cfg.agents[this.agentName] : undefined;
-    if (this.agent) await this.agent.kill();
-    if (spec?.hooks?.shutdown) {
-      const res = await runHook(spec.hooks.shutdown, JSON.stringify({ reason }), this.hookEnv);
-      if (res.code !== 0) this.log.error("shutdown hook failed", { connection: this.id, stderr: res.stderr.slice(-2000) });
-    }
     try {
-      rmSync(this.stateDir, { recursive: true, force: true });
-    } catch {
-      /* best effort */
+      if (this.agent) await this.agent.kill();
+      if (spec?.hooks?.shutdown) {
+        const res = await runHook(spec.hooks.shutdown, JSON.stringify({ reason }), this.hookEnv);
+        if (res.code !== 0) this.log.error("shutdown hook failed", { connection: this.id, stderr: res.stderr.slice(-2000) });
+      }
+      try {
+        rmSync(this.stateDir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+    } finally {
+      // Mark released before onClose so liveWorkspaceDirs no longer includes this
+      // connection's dirs, allowing sessionEnded (called from onClose) to delete them.
+      this.released = true;
+      this.onClose?.();
     }
-    // Mark released before onClose so liveWorkspaceDirs no longer includes this
-    // connection's dirs, allowing sessionEnded (called from onClose) to delete them.
-    this.released = true;
-    this.onClose?.();
   }
 
   get isClosed(): boolean {

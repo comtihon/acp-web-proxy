@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { createHash, createPublicKey, verify, type JsonWebKey } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
+import type { webcrypto } from "node:crypto";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -339,7 +340,7 @@ describe("enrollment poll proof", () => {
     expect(req.headers.authorization).toBe("Bearer poll-token-dummy");
     const proof = String(req.headers["x-carrier-proof"]);
     const [h, c, sig] = proof.split(".");
-    const header = b64json(h) as { typ: string; alg: string; jwk: JsonWebKey };
+    const header = b64json(h) as { typ: string; alg: string; jwk: webcrypto.JsonWebKey };
     expect(header).toEqual({ typ: "carrier-proof+jwt", alg: "ES256", jwk: key.publicJwk });
     const claims = b64json(c) as { htm: string; htu: string; iat: number; jti: unknown; ath: string };
     const url = `${api}${RUNNERS_PATH}/enrollments/enr%201/poll`;

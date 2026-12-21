@@ -192,6 +192,74 @@ The agent inherits the proxy's environment **minus** every `ACP_PROXY_*`
 variable, plus `agents.<name>.env`, `_proxy/launch` `env`, and the prepare
 hook's `env`.
 
+### Workspace clean-up
+
+```yaml
+workspace_autoclean_days: 7   # -1 never (default), 0 when the session ends, N days after it ended
+```
+
+Session directories are the direct children of `workspace_root` (carrier runs
+each step in `<workspace_root>/<run_id>`). One is *live* while an open
+connection uses it as its `session/new` / `session/load` `cwd` (or a path
+below it) or as `config.workspace.dir`; a live directory is never deleted.
+
+- `-1`: nothing is ever deleted, and `_proxy/remove_workspace` is refused
+  (`reason: "disabled"`).
+- `0`: a directory is deleted as soon as the last connection using it ends.
+  **Warning**: if the same directory is reused across multiple connections —
+  for example, carrier reconnects after a network drop or resumes a run across
+  `waiting_quota` pauses — `0` deletes the directory after the first connection
+  ends, before the next one starts. Use `N > 0` whenever a directory may be
+  shared across connections. The startup sweep (and the hourly one) keeps a
+  directory for a **1-hour grace period**: one whose activity marker is newer
+  than an hour, or that has no marker yet (it gets one and waits an hour), is
+  not deleted, so a restarted proxy does not destroy work a client is about to
+  reconnect to. Only a connection ending (or `_proxy/remove_workspace`) deletes
+  a directory immediately.
+- `N > 0`: session activity is tracked in a sidecar marker
+  (`<workspace_root>/.acp-janitor/<name>`), written on session start, session
+  end, and each hourly sweep for live directories. A directory is deleted once
+  its marker is older than `N` days. Directories with no marker (created before
+  this feature was enabled) get one on the first sweep; the N-day clock starts
+  from then, so no directory is deleted before the proxy has observed it for at
+  least `N` days.
+
+Names starting with `.` are reserved for the proxy and rejected as workspace
+dirs (`.carrier-sync`, `.acp-janitor`, `.tmp-*`). The sweep never ages out a
+dot name or a symlink, with one exception: an orphan `.tmp-<name>` (its session
+directory is gone and `<name>` is not live) **is** removed by every sweep, with
+any `workspace_autoclean_days`, including `-1`, so leftovers of a crashed proxy
+do not pile up. A symlink is refused as `config.workspace.dir` and as a
+`session/new` / `session/load` `cwd` (also when a path component below the root
+is a link, or the path resolves outside the real `workspace_root`), and
+`_proxy/remove_workspace` refuses a symlink target with an error. A deleted
+directory's sync record goes with it.
+
+When `workspace_root` is configured the proxy sets `TMPDIR`, `TMP` and `TEMP`
+for each agent to `<workspace_root>/.tmp-<session-name>/` (a sibling of the
+session dir, created with mode 0700) **only when the launch has a
+`config.workspace.dir`**. Temp files are isolated from the workspace archive and
+are removed when the session ends regardless of `workspace_autoclean_days`.
+Without a workspace sync dir there is no sibling: `TMPDIR` is
+`<state_dir>/<connection>/.tmp`, which is removed at shutdown.
+
+The `.tmp-<name>` scratch dir is removed on session end **always**, by design:
+agents keep resume state in their home directories, not in `TMPDIR`, so nothing
+that must survive a session may be put there.
+
+Path checks for a `session/new` / `session/load` `cwd` (and a `cwd` chosen by
+the prepare hook) under `workspace_root`: a first component starting with `.` is
+refused (reserved), every existing component from the root down is `lstat`ed
+and any symlink, dangling ones included, is refused, and a `cwd` nested inside
+another live session's directory is refused. Remaining limit (TOCTOU): the
+check is not a lock, so an agent can still swap a component *inside its own*
+session directory for a link between the check and a later use; components
+directly under the root cannot be swapped by a session's agent.
+
+On shutdown the proxy waits at most 60 s for queued frames (e.g. a final upload
+notification), kills a running prepare hook and cancels a workspace restore in
+flight; stopping the process (SIGTERM/SIGINT) exits after 90 s at the latest.
+
 ### Dial mode
 
 ```yaml
@@ -209,7 +277,17 @@ commit, hostname, os, arch, tz}`. The client asks for a connection with
 a **data** socket to `<url>/connections/<connection_id>` which behaves exactly
 like a listen-mode `/acp` socket (`url`, if given, must be on the same origin;
 `resume: true` fails for an unknown connection instead of creating one).
-`_proxy/close {connection_id}` ends one. The control socket reconnects with
+`_proxy/close {connection_id}` ends one. `_proxy/remove_workspace {dir}`
+deletes a session directory directly in `workspace_root` once its run ended
+(`{removed: true}`, or `{removed: false, reason: "disabled" | "in use" |
+"absent" | "not a directory" | "error"}`; an invalid path or a symlink is a
+JSON-RPC error); it is honoured only when the machine enabled
+[workspace clean-up](#workspace-clean-up), and never for a directory an open
+connection still uses (liveness is the only guard). This method trusts the
+authenticated dial client (carrier) and removes the directory immediately,
+also right after a run ended and its activity marker was just touched; marker
+age is only checked by the sweep.
+The control socket reconnects with
 exponential backoff (`reconnect_s` … `reconnect_max_s`, with jitter) and stops
 for good when the client refuses the token (HTTP 401/403, close 4401/4403).
 

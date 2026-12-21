@@ -8,6 +8,9 @@
  *     client → proxy  _proxy/open {connection_id?, last_seq?, resume?, url?} → {connection_id}
  *     client → proxy  _proxy/close {connection_id}                    → {}
  *     client → proxy  _proxy/ping                                      → {connections}
+ *     client → proxy  _proxy/remove_workspace {dir}  → {removed: true} | {removed: false, reason}
+ *                     (a session directory directly in workspace_root, when its run
+ *                     ended; only with workspace_autoclean_days >= 0, never a live one)
  *     client → proxy  _proxy/update {ref, sha}                        → {accepted, state, reason?}
  *     proxy → client  _proxy/update_status {state, ref?, sha?, error?}  (notification)
  *
@@ -104,6 +107,7 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
   let control: WebSocket | null = null;
   let retry: NodeJS.Timeout | null = null;
   let attempt = 0;
+  registry.janitor?.start();
 
   const openData = (connectionId: string, lastSeq: number, url?: string) => {
     let conn = registry.get(connectionId);
@@ -207,6 +211,11 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
         const conn = registry.get(String(msg.params?.connection_id ?? ""));
         void conn?.shutdown("client closed");
         reply({});
+      } else if (msg.method === "_proxy/remove_workspace") {
+        const dir = msg.params?.dir;
+        if (!registry.janitor) return fail("_proxy/remove_workspace: no workspace_root on this machine");
+        if (typeof dir !== "string") return fail("_proxy/remove_workspace: dir must be a string");
+        void registry.janitor.remove(dir).then(reply, (err: Error) => fail(`_proxy/remove_workspace: ${err.message}`));
       } else if (msg.method === "_proxy/ping") {
         reply({ connections: registry.connections.size });
       } else if (msg.method === "_proxy/update" && opts.onUpdate) {

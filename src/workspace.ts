@@ -30,11 +30,12 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -77,7 +78,7 @@ export interface RestoreResult {
 /** The sync records' directory, directly in `workspace_root` (never inside a session dir). */
 export const SYNC_DIR = ".carrier-sync";
 
-const TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
+export const TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
 
 /** The launch config's `workspace`, validated; null when absent; a string on error. */
 export function parseWorkspaceSync(raw: unknown, root: string | undefined): WorkspaceSync | null | string {
@@ -87,8 +88,11 @@ export function parseWorkspaceSync(raw: unknown, root: string | undefined): Work
   if (!root) return "config.workspace needs `workspace_root` in the proxy config";
   if (typeof w.dir !== "string" || !isAbsolute(w.dir)) return "config.workspace.dir must be an absolute path";
   const rel = relative(resolve(root), resolve(w.dir));
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return `config.workspace.dir must lie inside ${root}`;
-  if (rel.split(/[\\/]/)[0] === SYNC_DIR) return `config.workspace.dir must not lie inside ${SYNC_DIR}`;
+  if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return `config.workspace.dir must lie inside ${root}`;
+  const firstComponent = rel.split(/[\\/]/)[0]!;
+  if (firstComponent.startsWith(".")) return `config.workspace.dir must not use a dot-prefixed name (${firstComponent} is reserved)`;
+  const unsafe = unsafeWorkspacePath(root, w.dir);
+  if (unsafe) return unsafe;
   const url = (k: string) => {
     const v = w[k];
     if (v === undefined || v === null || v === "") return undefined;
@@ -109,6 +113,64 @@ export function parseWorkspaceSync(raw: unknown, root: string | undefined): Work
   }
 }
 
+/** A comparable form of `p`: resolved, and lower-cased on win32 (case-insensitive file system). */
+export function pathKey(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") return win32.resolve(p).toLowerCase();
+  return posix.resolve(p);
+}
+
+/**
+ * Why `dir` (inside `root`) must not be used as a workspace directory, or null.
+ * Every existing component from the root down to `dir` is lstat'ed and a symlink
+ * (also a dangling one) is refused; the deepest existing ancestor must also
+ * resolve inside the real `root`. A component that does not exist yet is fine:
+ * mkdir creates it as a real directory.
+ *
+ * Limit (TOCTOU): this is a check, not a lock. A process that can write inside
+ * the session's own directory (its agent) can swap a component below it for a
+ * link between the check and a later mkdir/restore/upload. Components directly
+ * under the root cannot be swapped by one session's agent (it only writes in its
+ * own dir; sessions nested in another live session's dir are refused by
+ * Connection), which is why that is the boundary that matters.
+ */
+export function unsafeWorkspacePath(root: string, dir: string): string | null {
+  const absRoot = resolve(root);
+  const absDir = resolve(dir);
+  const rel = relative(absRoot, absDir);
+  if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return null; // not inside root: callers reject it
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(absRoot);
+  } catch {
+    return null; // no root yet: nothing can be linked; mkdir creates it
+  }
+  let cur = absRoot;
+  for (const part of rel.split(/[\\/]/)) {
+    cur = join(cur, part);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT" || (e as NodeJS.ErrnoException).code === "ENOTDIR") break; // missing: created later as a real dir
+      return `${dir} cannot be inspected (${(e as NodeJS.ErrnoException).code ?? "error"})`;
+    }
+    if (st.isSymbolicLink()) return `${dir} is or is below a symlink (${cur}); workspace directories must be real directories inside ${root}`;
+  }
+  let probe = absDir;
+  for (;;) {
+    try {
+      const real = realpathSync(probe);
+      const back = relative(realRoot, real);
+      const inside = back === "" || (back !== ".." && !back.startsWith(".." + sep) && !isAbsolute(back));
+      return inside ? null : `${dir} resolves outside ${root} (symlink)`;
+    } catch {
+      const up = dirname(probe);
+      if (up === probe) return null;
+      probe = up;
+    }
+  }
+}
+
 /**
  * Restore `dir` from `download_url`.
  *
@@ -119,14 +181,15 @@ export function parseWorkspaceSync(raw: unknown, root: string | undefined): Work
  * archive version than the one now in the store, i.e. another step uploaded
  * meanwhile; then its contents are "replaced" by that archive.
  */
-export async function restoreWorkspace(ws: WorkspaceSync, tmpDir: string): Promise<RestoreResult> {
+export async function restoreWorkspace(ws: WorkspaceSync, tmpDir: string, abort?: AbortSignal): Promise<RestoreResult> {
+  const signal = () => (abort ? AbortSignal.any([AbortSignal.timeout(TRANSFER_TIMEOUT_MS), abort]) : AbortSignal.timeout(TRANSFER_TIMEOUT_MS));
   const exclude = ws.exclude ?? [];
   if (existsSync(ws.dir) && readdirSync(ws.dir).length > 0) {
     const record = readSyncRecord(ws);
     const kept = (baseline: Manifest): RestoreResult => ({ outcome: "kept", baseline, files: Object.keys(buildManifest(ws.dir, exclude)).length });
     // No record: nothing to compare against; what is here is taken as synced.
     if (!record || !ws.download_url) return kept(record?.manifest ?? buildManifest(ws.dir, exclude));
-    const res = await fetch(ws.download_url, { signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) });
+    const res = await fetch(ws.download_url, { signal: signal() });
     // The archive is gone: everything here still has to be uploaded.
     if (res.status === 404) return kept({});
     if (!res.ok || !res.body) throw new Error(`GET workspace archive: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
@@ -148,7 +211,7 @@ export async function restoreWorkspace(ws: WorkspaceSync, tmpDir: string): Promi
   }
   mkdirSync(ws.dir, { recursive: true });
   if (!ws.download_url) return { outcome: "empty", baseline: {}, files: 0 };
-  const res = await fetch(ws.download_url, { signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) });
+  const res = await fetch(ws.download_url, { signal: signal() });
   // Nothing uploaded yet: the first step of a run starts empty.
   if (res.status === 404) return { outcome: "empty", baseline: {}, files: 0 };
   if (!res.ok || !res.body) throw new Error(`GET workspace archive: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
@@ -212,7 +275,7 @@ function synced(ws: WorkspaceSync, version: string | null, outcome: RestoreOutco
 
 /** Walk `dir`: regular files and symlinks (not followed), minus `exclude` matches. */
 export function buildManifest(dir: string, exclude: string[] = []): Manifest {
-  const matchers = exclude.map(globToRegExp);
+  const matchers = exclude.map((e) => globToRegExp(e));
   const excluded = (rel: string) => matchers.some((re) => re.test(rel) || rel.split("/").some((part) => re.test(part)));
   const out: Manifest = {};
   const walk = (abs: string, rel: string) => {
@@ -280,7 +343,7 @@ export function globToRegExp(glob: string): RegExp {
 /** `<workspace_root>/.carrier-sync/<sha256(dir) first 16 hex>.json`; null without a root. */
 export function syncRecordPath(ws: WorkspaceSync): string | null {
   if (!ws.root) return null;
-  const key = createHash("sha256").update(ws.dir).digest("hex").slice(0, 16);
+  const key = createHash("sha256").update(pathKey(ws.dir)).digest("hex").slice(0, 16);
   return join(ws.root, SYNC_DIR, `${key}.json`);
 }
 
@@ -289,7 +352,7 @@ export function readSyncRecord(ws: WorkspaceSync): SyncRecord | null {
   if (!file || !existsSync(file)) return null;
   try {
     const r = JSON.parse(readFileSync(file, "utf8")) as SyncRecord;
-    if (r.dir !== ws.dir || !r.manifest || typeof r.manifest !== "object") return null;
+    if (typeof r.dir !== "string" || pathKey(r.dir) !== pathKey(ws.dir) || !r.manifest || typeof r.manifest !== "object") return null;
     return { dir: r.dir, version: typeof r.version === "string" ? r.version : null, manifest: r.manifest };
   } catch {
     return null;
@@ -300,6 +363,9 @@ export function readSyncRecord(ws: WorkspaceSync): SyncRecord | null {
 export function writeSyncRecord(ws: WorkspaceSync, record: SyncRecord): void {
   const file = syncRecordPath(ws);
   if (!file) return;
+  // Skip if the dir was removed between the upload and this write; don't recreate
+  // a record for a dir that the janitor just cleaned up.
+  if (!existsSync(ws.dir)) return;
   mkdirSync(join(ws.root!, SYNC_DIR), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(record));

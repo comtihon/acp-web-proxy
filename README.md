@@ -221,14 +221,17 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
   from then, so no directory is deleted before the proxy has observed it for at
   least `N` days.
 
-Names starting with `.` (`.carrier-sync`) and symlinks are never deleted by
-a sweep; `_proxy/remove_workspace` also refuses a symlink target. A deleted
-directory's sync record goes with it. When `workspace_root` is configured the
-proxy sets `TMPDIR`, `TMP` and `TEMP` for each agent to
-`<session workspace dir>/.tmp` (created with mode 0700, excluded from workspace
-archives), so agent temp files land inside the workspace and are removed with
-it. Without workspace sync the temp dir is inside the connection's state dir
-and is removed at shutdown.
+Names starting with `.` (`.carrier-sync`, `.acp-janitor`, `.tmp-*`) and
+symlinks are never deleted by a sweep and are rejected as workspace dirs.
+`_proxy/remove_workspace` also refuses a symlink target. A deleted directory's
+sync record goes with it.
+
+When `workspace_root` is configured the proxy sets `TMPDIR`, `TMP` and `TEMP`
+for each agent to `<workspace_root>/.tmp-<session-name>/` (a sibling of the
+session dir, created with mode 0700). Temp files are isolated from the workspace
+archive and are removed when the session ends regardless of
+`workspace_autoclean_days`. Without a workspace sync dir the temp dir falls back
+to a path inside the connection's state dir, which is removed at shutdown.
 
 ### Dial mode
 

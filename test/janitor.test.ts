@@ -12,6 +12,7 @@ import { DAY_MS, MARKER_DIR, STARTUP_GRACE_MS, WorkspaceJanitor, sessionDirName 
 import { buildManifest, syncRecordPath, writeSyncRecord } from "../src/workspace.js";
 
 const FAKE = resolve(__dirname, "fixtures/fake-agent.mjs");
+const SLOW_HOOK = resolve(__dirname, "fixtures/slow-hook.mjs");
 const TOKEN = "s3cret";
 
 let handles: Array<{ close(): Promise<void> }> = [];
@@ -112,6 +113,18 @@ describe("workspace autoclean config", () => {
 
   it("error message does not say '> 0' since 0 is accepted", () => {
     expect(() => cfg({ workspace_autoclean_days: -2 })).toThrow(/positive/);
+  });
+});
+
+describe("parseWorkspaceSync dot-name rejection", () => {
+  it("rejects config.workspace.dir whose first path component starts with a dot", async () => {
+    const root = newRoot();
+    const h = await serve(cfg({ workspace_root: root, workspace_autoclean_days: 7 }));
+    const c = await client(h.port);
+    // .tmp-foo is a reserved dot-prefixed sibling name.
+    const res = await c.call("_proxy/launch", { config: { workspace: { dir: join(root, ".tmp-foo") } } });
+    expect(res.error).toBeTruthy();
+    expect(String((res.error as { message?: string } | undefined)?.message ?? "")).toMatch(/dot-prefixed/);
   });
 });
 
@@ -252,6 +265,15 @@ describe("workspace removal on request", () => {
     expect(await janitor(root, 7).remove(join(root, "run-2"))).toEqual({ removed: false, reason: "absent" });
   });
 
+  it("refuses a recently-used directory (marker touched within 10 minutes)", async () => {
+    const root = newRoot();
+    // sessionDirWithMarker creates a fresh marker (age=0 → touched now).
+    const dir = sessionDirWithMarker(root, "run-1", 0);
+    const result = await janitor(root, 7).remove(dir);
+    expect(result).toEqual({ removed: false, reason: "recently used" });
+    expect(existsSync(dir)).toBe(true); // dir was not deleted
+  });
+
   it("refuses the root, paths outside it, nested paths and dot names", async () => {
     const root = newRoot();
     const j = janitor(root, 0);
@@ -377,6 +399,22 @@ describe("orphaned marker pruning", () => {
   });
 });
 
+describe(".tmp-<name> sibling removed even with days=-1 (autoclean disabled)", () => {
+  it("cleans up the TMPDIR sibling when the session ends even if workspace_autoclean_days=-1", async () => {
+    const root = newRoot();
+    sessionDir(root, "run-1");
+    const sibling = join(root, ".tmp-run-1");
+    mkdirSync(sibling, { recursive: true });
+    writeFileSync(join(sibling, "tmp.bin"), "x");
+    // days=-1: session dir is kept, but .tmp-<name> sibling must be removed.
+    const j = new WorkspaceJanitor(root, -1, () => new Set<string>(), silentLogger);
+    handles.push({ close: () => j.close() });
+    await j.sessionEnded(["run-1"]);
+    expect(existsSync(join(root, "run-1"))).toBe(true); // session dir kept
+    expect(existsSync(sibling)).toBe(false); // sibling removed
+  });
+});
+
 describe("symlink session dirs are skipped at session end", () => {
   it("sessionEnded skips a symlink dir and does not follow its target", async () => {
     const root = newRoot();
@@ -438,17 +476,6 @@ describe("workspace manifest includes nested .tmp dirs (TMPDIR is now a sibling)
   });
 });
 
-describe("syncRecordPath win32 case-insensitive consistency", () => {
-  it("produces the same path regardless of session dir name casing (win32 only)", () => {
-    if (process.platform !== "win32") return; // only relevant on case-insensitive FS
-    const root = newRoot();
-    // Connection writes the record with original casing.
-    const ws1 = { dir: join(root, "Run-1"), root };
-    // Janitor deletes with lowercase name (from sessionDirName).
-    const ws2 = { dir: join(root, "run-1"), root };
-    expect(syncRecordPath(ws1)).toBe(syncRecordPath(ws2));
-  });
-});
 
 describe("workspace clean-up when a session ends", () => {
   it("with 0 deletes the session directory once the connection ends", async () => {
@@ -542,7 +569,9 @@ describe("_proxy/remove_workspace (dial mode)", () => {
 
   it("removes a finished run's directory and refuses a path outside the workspace", async () => {
     const root = newRoot();
-    const dir = sessionDir(root, "run-1");
+    // Use a 1-day-old marker so the janitor sweep does not overwrite it with a
+    // fresh one (which would trigger the recently-used protection).
+    const dir = sessionDirWithMarker(root, "run-1", 1);
     const request = await carrier(root, 7);
     expect((await request(1, { dir })).result).toEqual({ removed: true });
     expect(existsSync(dir)).toBe(false);
@@ -557,6 +586,60 @@ describe("_proxy/remove_workspace (dial mode)", () => {
     const request = await carrier(root, -1);
     expect((await request(1, { dir })).result).toEqual({ removed: false, reason: "disabled" });
     expect(existsSync(dir)).toBe(true);
+  });
+});
+
+describe("launch abort when connection is shut down during prepare hook", () => {
+  it("does not spawn the agent and does not mark dirs live when connection closes during the prepare hook", async () => {
+    // Scenario: idle timeout fires while a slow prepare hook is running.
+    // After the hook finishes launch() must check this.closed and abort.
+    const root = newRoot();
+    const wsDir = join(root, "run-1");
+    mkdirSync(wsDir, { recursive: true });
+    const signalFile = join(root, "hook-started");
+
+    const h = await startServer(normalizeConfig({
+      listen: { host: "127.0.0.1", port: 0, path: "/acp" },
+      tokens: [TOKEN],
+      state_dir: mkdtempSync(join(tmpdir(), "acpwp-")),
+      idle_timeout_s: 0.05, // 50 ms — fires well before the hook finishes
+      agents: {
+        fake: {
+          command: [process.execPath, FAKE],
+          hooks: { prepare: [process.execPath, SLOW_HOOK, signalFile] },
+        },
+      },
+      workspace_root: root,
+      workspace_autoclean_days: 7,
+    }), silentLogger);
+    handles.push(h);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${h.port}/acp`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    await new Promise<void>((r, j) => { ws.once("open", () => r()); ws.once("error", j); });
+    handles.push({ close: () => { ws.close(); return Promise.resolve(); } });
+
+    // Send launch (hook will sleep 2 s) then immediately detach — idle timer will fire.
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "_proxy/launch",
+      params: { config: { workspace: { dir: wsDir } } } }));
+
+    // Wait for the hook to signal that it started.
+    await until(() => existsSync(signalFile));
+
+    // Detach the socket so the idle timer fires (50 ms).
+    ws.close();
+
+    // Wait until the connection is fully released.
+    await until(() => {
+      const conns = [...h.registry.connections.values()];
+      return conns.length === 0 || conns.every((c) => c.isReleased);
+    }, 5000);
+
+    // No connection should have an agent running, and the dir must not be live.
+    const conns = [...h.registry.connections.values()];
+    expect(conns.every((c) => c.isClosed)).toBe(true);
+    expect(h.registry.liveWorkspaceDirs().has("run-1")).toBe(false);
   });
 });
 

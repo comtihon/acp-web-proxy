@@ -34,7 +34,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -87,8 +87,9 @@ export function parseWorkspaceSync(raw: unknown, root: string | undefined): Work
   if (!root) return "config.workspace needs `workspace_root` in the proxy config";
   if (typeof w.dir !== "string" || !isAbsolute(w.dir)) return "config.workspace.dir must be an absolute path";
   const rel = relative(resolve(root), resolve(w.dir));
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return `config.workspace.dir must lie inside ${root}`;
-  if (rel.split(/[\\/]/)[0] === SYNC_DIR) return `config.workspace.dir must not lie inside ${SYNC_DIR}`;
+  if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return `config.workspace.dir must lie inside ${root}`;
+  const firstComponent = rel.split(/[\\/]/)[0]!;
+  if (firstComponent.startsWith(".")) return `config.workspace.dir must not use a dot-prefixed name (${firstComponent} is reserved)`;
   const url = (k: string) => {
     const v = w[k];
     if (v === undefined || v === null || v === "") return undefined;
@@ -280,10 +281,7 @@ export function globToRegExp(glob: string): RegExp {
 /** `<workspace_root>/.carrier-sync/<sha256(dir) first 16 hex>.json`; null without a root. */
 export function syncRecordPath(ws: WorkspaceSync): string | null {
   if (!ws.root) return null;
-  // On win32 the filesystem is case-insensitive; normalise to lowercase so that
-  // the hash is consistent regardless of which casing the caller used.
-  const dirKey = process.platform === "win32" ? ws.dir.toLowerCase() : ws.dir;
-  const key = createHash("sha256").update(dirKey).digest("hex").slice(0, 16);
+  const key = createHash("sha256").update(ws.dir).digest("hex").slice(0, 16);
   return join(ws.root, SYNC_DIR, `${key}.json`);
 }
 

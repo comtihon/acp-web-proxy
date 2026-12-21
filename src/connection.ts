@@ -110,8 +110,10 @@ export class Connection {
   /**
    * Mark `dir` as in use while this connection lives, so clean-up leaves it alone.
    * Returns the session dir name (for awaitRemoval callers), or null.
+   * No-ops when the connection is already closed/released.
    */
   private useDir(dir: string): string | null {
+    if (this.closed || this.released) return null;
     const name = this.cfg.workspace_root ? sessionDirName(this.cfg.workspace_root, dir) : null;
     if (name) {
       this.sessionDirs.add(name);
@@ -277,10 +279,13 @@ export class Connection {
     if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
     const rel = relative(resolve(root), resolve(cwd));
     if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return;
+    // Dot-prefixed names (.acp-janitor, .carrier-sync, .tmp-*) are reserved for the proxy.
+    if (rel.split(/[\\/]/)[0]?.startsWith(".")) return;
     // useDir marks this connection live synchronously before we await the lock,
     // so the liveness check in doRemove() sees us and skips the removal.
     const name = this.useDir(cwd);
     if (name && this.janitor) await this.janitor.awaitRemoval(name);
+    if (this.closed) return; // connection shut down while waiting for removal
     try {
       if (!existsSync(cwd) && msg.method === "session/load") {
         this.log.warn("session/load cwd no longer exists (may have been cleaned up); creating empty", { connection: this.id, cwd });
@@ -384,12 +389,14 @@ export class Connection {
       // so the liveness check in doRemove() sees us and skips the removal.
       const wsName = this.useDir(ws.dir);
       if (wsName && this.janitor) await this.janitor.awaitRemoval(wsName);
+      if (this.closed) return "connection was shut down";
       try {
         this.restored = await restoreWorkspace(ws, this.stateDir);
       } catch (e) {
         this.log.error("workspace restore failed", { connection: this.id, dir: ws.dir, err: String(e) });
         return `workspace restore failed: ${(e as Error).message}`;
       }
+      if (this.closed) return "connection was shut down";
       this.workspace = ws;
       this.baseline = this.restored.baseline;
       this.log.info("workspace ready", { connection: this.id, dir: ws.dir, restore: this.restored.outcome, files: this.restored.files });
@@ -422,10 +429,12 @@ export class Connection {
     if (cwd) {
       const specCwdName = this.useDir(cwd);
       if (specCwdName && this.janitor) await this.janitor.awaitRemoval(specCwdName);
+      if (this.closed) return "connection was shut down";
     }
 
     if (spec.hooks?.prepare) {
       const res = await runHook(spec.hooks.prepare, JSON.stringify(launchConfig), { ...this.hookEnv, ...callerEnv }, cwd);
+      if (this.closed) return "connection was shut down";
       if (res.code !== 0) {
         this.log.error("prepare hook failed", { connection: this.id, code: res.code, stderr: res.stderr.slice(-2000) });
         return `prepare hook failed (exit ${res.code}${res.timedOut ? ", timed out" : ""}): ${res.stderr.slice(-2000)}`;
@@ -436,9 +445,12 @@ export class Connection {
         if (out.args?.length) command = [...command, ...out.args];
         if (out.cwd) {
           cwd = out.cwd;
-          // Track the cwd the prepare hook selected as a live workspace dir.
+          // Mark the hook-selected cwd live before trusting it.
           const hookCwdName = this.useDir(cwd);
           if (hookCwdName && this.janitor) await this.janitor.awaitRemoval(hookCwdName);
+          if (this.closed) return "connection was shut down";
+          // Error if the cwd the hook selected does not exist (the hook is responsible for creating it).
+          if (!existsSync(cwd)) return `prepare hook set a cwd that does not exist: ${cwd}`;
         }
         extraEnv = out.env ?? {};
       } catch (e) {
@@ -538,11 +550,11 @@ export class Connection {
     this.closed = true;
     this.clearIdle();
     this.log.info("shutting down connection", { connection: this.id, reason });
-    // Flush any queued frames (e.g. the workspace upload notification) before
-    // killing the agent so the client receives them on the same socket.
-    await this.flushed();
     const spec = this.agentName ? this.cfg.agents[this.agentName] : undefined;
     try {
+      // Flush any queued frames (e.g. the workspace upload notification) before
+      // killing the agent so the client receives them on the same socket.
+      await this.flushed();
       if (this.agent) await this.agent.kill();
       if (spec?.hooks?.shutdown) {
         const res = await runHook(spec.hooks.shutdown, JSON.stringify({ reason }), this.hookEnv);
@@ -553,6 +565,8 @@ export class Connection {
       } catch {
         /* best effort */
       }
+    } catch (err) {
+      this.log.warn("error during connection shutdown", { connection: this.id, err: String(err) });
     } finally {
       // Mark released before onClose so liveWorkspaceDirs no longer includes this
       // connection's dirs, allowing sessionEnded (called from onClose) to delete them.

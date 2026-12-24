@@ -87,10 +87,18 @@ jobs:
             echo "SKIP=true" >> "$GITHUB_ENV"
             exit 0
           fi
+          # Nothing new since the last release (e.g. two dispatches after one
+          # merge, or a dispatch with only bump commits since): skip.
+          last=$(git describe --tags --abbrev=0 --match 'v*' "$tip" 2>/dev/null || true)
+          if [ -n "$last" ] && [ -z "$(git log --format='%H %s' "$last..$tip" | grep -vE '^[0-9a-f]{40} chore: bump version to [0-9]+\.[0-9]+\.[0-9]+ \[skip ci\]$' || true)" ]; then
+            echo "::notice::nothing new on main since $last"
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
           git checkout -q --detach "$tip"
           echo "Releasing $tip (tested: $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: env.SKIP != 'true'
         with:
           node-version: 22

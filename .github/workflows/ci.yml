@@ -7,7 +7,8 @@
 #               workflow_dispatch, weekly schedule: build, npm pack, install
 #               the tarball like a user would and smoke-test the installed CLI
 #               end to end (Node 20 and 22); the whole vitest suite on Node 22
-#               with the carrier proof cross-check required, plus coverage.
+#               with the carrier proof cross-check required, plus coverage;
+#               the claude and codex agent images build and start.
 #               Aggregated by `full-suite`.
 #   release     push to main, or a dispatch on main with release=true (sent
 #               by the Dependabot merge workflow), after `pr-gate` and
@@ -57,7 +58,7 @@ permissions:
   contents: read
 
 env:
-  NODE_VERSION: "20" # lowest supported (package.json engines >=20)
+  NODE_VERSION: "22" # development toolchain, including Vitest 5
 
 jobs:
   # ---------------------------------------------------------------- cheap tier
@@ -80,7 +81,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -148,18 +149,20 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
       - run: npm run build
       - name: Build info is stamped with this commit
         run: test "$(node -p 'require("./dist/build-info.json").commit')" = "$GITHUB_SHA"
-      - name: Pack and install the tarball like a user would
-        run: |
-          npm pack --pack-destination "$RUNNER_TEMP"
-          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/acp-web-proxy-*.tgz
+      - run: npm pack --pack-destination "$RUNNER_TEMP"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install the tarball like a user would
+        run: npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/acp-web-proxy-*.tgz
       - name: Smoke test the installed CLI (version, serve, ACP turn over WebSocket)
         env:
           SMOKE_EXPECT_COMMIT: ${{ github.sha }}
@@ -172,9 +175,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
       # test/fixtures/carrier_proof.py is carrier's own proof verifier: the
       # runner's DPoP-style proofs are checked against it, not just against
@@ -192,10 +195,29 @@ jobs:
           # shellcheck disable=SC2016 # ${...} is a JS template literal, not shell
           node -e 'const t=require("./coverage/coverage-summary.json").total; console.log(`### Coverage: ${t.lines.pct}% lines, ${t.branches.pct}% branches`)' >> "$GITHUB_STEP_SUMMARY"
 
+  images:
+    name: agent images (claude, codex)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build agent-base, claude and codex
+        run: |
+          docker build --target agent-base --build-arg ACP_WEB_PROXY_COMMIT="$GITHUB_SHA" -t acp-web-proxy:agent-base .
+          docker build -f images/claude/Dockerfile -t acp-web-proxy:claude .
+          docker build -f images/codex/Dockerfile -t acp-web-proxy:codex .
+      - name: Each image runs its proxy and agent CLI
+        run: |
+          for a in claude codex; do
+            docker run --rm acp-web-proxy:$a version | grep -q "$GITHUB_SHA"
+            docker run --rm --entrypoint sh acp-web-proxy:$a -c "command -v $a && command -v $([ $a = claude ] && echo claude-agent-acp || echo codex-acp)"
+          done
+
   full-suite:
     name: full-suite
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
-    needs: [pr-gate, build, coverage]
+    needs: [pr-gate, build, coverage, images]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

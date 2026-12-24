@@ -20,6 +20,7 @@ import type { Credentials, Home } from "./home.js";
 import type { Logger } from "./log.js";
 import { writePid } from "./service.js";
 import { BUILD } from "./buildinfo.js";
+import { addSentrySecrets, flushSentry } from "./sentry.js";
 import { connectedFile } from "./supervisor.js";
 import { EXIT_SWITCH, Updater, updateSettings as updateSettingsOf, resultFile, type UpdateResult, type UpdateSettings } from "./update.js";
 
@@ -50,6 +51,21 @@ export function deviceKeyFile(home: Home): string {
     /* no config yet */
   }
   return home.deviceKeyFile;
+}
+
+/**
+ * The device key that signs enrollment polls, loaded (or created) at the path
+ * `install` used for the enrollment's `device_key`; undefined when unreadable,
+ * so the poll goes without proof and waits for ordinary approval.
+ */
+export function enrollmentKey(home: Home, log: Logger): DeviceKey | undefined {
+  const file = deviceKeyFile(home);
+  try {
+    return DeviceKey.loadOrCreate(file);
+  } catch (err) {
+    log.warn("device key unreadable; enrollment poll goes without proof", { file, err: (err as Error).message });
+    return undefined;
+  }
 }
 
 /**
@@ -110,11 +126,14 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
     stopping = true;
     log.info("stopping", { signal: sig });
     await dial?.close();
+    await flushSentry();
     process.exit(0);
   };
   process.on("SIGTERM", () => void stop("SIGTERM"));
   process.on("SIGINT", () => void stop("SIGINT"));
 
+  // Loaded once (null: not tried yet); install writes the key before the enrollment that names it.
+  let pollKey: DeviceKey | undefined | null = null;
   while (!stopping) {
     const creds = home.credentials();
     if (!creds) {
@@ -125,7 +144,9 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         continue;
       }
       home.setStatus({ state: "waiting_for_approval", carrier_url: e.carrier_url, code: e.code, expires_at: e.expires_at, approve_url: e.approve_url });
-      const r = await pollEnrollment(e);
+      addSentrySecrets(e.poll_token);
+      if (pollKey === null) pollKey = enrollmentKey(home, log);
+      const r = await pollEnrollment(e, fetch, pollKey);
       if (r.status === "pending" || r.status === "error") {
         if (r.status === "error") log.warn("enrollment poll failed", { error: r.error });
         if (Date.parse(e.expires_at) < Date.now() - 60_000) {
@@ -137,6 +158,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         continue;
       }
       if (r.status === "approved") {
+        addSentrySecrets(r.token);
         home.writeJson(home.credentialsFile, { carrier_url: e.carrier_url, runner_id: r.runner_id, runner_name: r.runner_name, token: r.token }, true);
         home.remove(home.enrollmentFile);
         log.info("approved", { runner: r.runner_id, name: r.runner_name });
@@ -152,6 +174,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
       continue;
     }
 
+    addSentrySecrets(creds.token);
     const broker = await ensureDeviceKey(home, creds, log);
     let cfg: ProxyConfig;
     try {
@@ -193,6 +216,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
         switchTo: async () => {
           switching = true;
           await handle?.close();
+          await flushSentry();
           process.exit(EXIT_SWITCH);
         },
       },

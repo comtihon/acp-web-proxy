@@ -4,8 +4,10 @@
 #
 # What happens next (.github/workflows/dependabot-*.yml): patch/minor PRs are
 # merged once CI is green and then released; majors are labelled
-# `dependabot-major` and wait for the major-update agent. Actions stay pinned
-# by SHA: Dependabot updates the SHA and its version comment.
+# `dependabot-major` and wait for carrier's agents, which fix them if needed
+# and label them `carrier-approved`; they are then merged once CI is green.
+# Actions stay pinned by SHA: Dependabot updates the SHA and its version
+# comment.
 version: 2
 
 updates:

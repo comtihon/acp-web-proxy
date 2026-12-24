@@ -7,7 +7,7 @@
 import { arch, hostname } from "node:os";
 import type { Enrollment } from "./home.js";
 import { VERSION } from "./dial.js";
-import type { DeviceKey, PublicJwk } from "./broker.js";
+import { PROOF_HEADER, type DeviceKey, type PublicJwk } from "./broker.js";
 
 export const RUNNERS_PATH = "/api/v1/acp/runners";
 
@@ -189,11 +189,21 @@ export type PollResult =
   | { status: "expired" }
   | { status: "error"; error: string };
 
-export async function pollEnrollment(e: Enrollment, f: Fetch = fetch): Promise<PollResult> {
+/**
+ * Ask carrier whether the enrollment was approved. With the machine's device
+ * key (the one sent as `device_key` in the enrollment) the poll carries an
+ * `X-Carrier-Proof` bound to the poll token: carrier approves a machine its
+ * definition repository pre-authorises once it proves it holds that key.
+ * Carriers without that feature ignore the header.
+ */
+export async function pollEnrollment(e: Enrollment, f: Fetch = fetch, key?: DeviceKey): Promise<PollResult> {
+  const url = `${e.carrier_url}${RUNNERS_PATH}/enrollments/${encodeURIComponent(e.enrollment_id)}/poll`;
+  const headers: Record<string, string> = { authorization: `Bearer ${e.poll_token}`, accept: "application/json" };
+  if (key) headers[PROOF_HEADER] = key.proof({ method: "GET", url, token: e.poll_token });
   let res: Response;
   try {
-    res = await f(`${e.carrier_url}${RUNNERS_PATH}/enrollments/${encodeURIComponent(e.enrollment_id)}/poll`, {
-      headers: { authorization: `Bearer ${e.poll_token}`, accept: "application/json" },
+    res = await f(url, {
+      headers,
       signal: AbortSignal.timeout(30_000),
     });
   } catch (err) {

@@ -41,6 +41,14 @@ Asking an agent works too — e.g. tell Claude Code *"install acp-web-proxy and
 connect it to https://carrier.example.com"*; it follows [INSTALL.md](INSTALL.md).
 How enrollment, revocation and reconnects work: [docs/runners.md](docs/runners.md).
 
+**Pre-authorised machines.** If carrier's definition repository lists this
+machine's device key in a runner file, carrier approves the enrollment
+automatically, without the number: the runner's enrollment poll proves it holds
+that key. `acp-web-proxy runner key` prints the public key (JSON with
+`device_key` and `device_key_thumbprint`, never the private half) for an admin
+to paste into the runner file. See
+[docs/runners.md#pre-authorised-machines](docs/runners.md#pre-authorised-machines).
+
 **Updates.** Carrier can ask a connected runner to move to a release
 (`vX.Y.Z`, pinned to its commit); the runner installs it next to the running
 version, waits until no agent is busy, switches over and rolls back on its own
@@ -78,6 +86,11 @@ agents:
 ```
 
 More in [`examples/`](examples).
+
+**Container images.** [`images/claude`](images/claude/Dockerfile) (Claude Code via
+`claude-agent-acp`) and [`images/codex`](images/codex/Dockerfile) (Codex via `codex-acp`)
+run an agent behind the proxy in listen or runner mode; build, login and
+Cloud Run notes in [docs/images.md](docs/images.md).
 
 ## Protocol
 
@@ -179,6 +192,74 @@ The agent inherits the proxy's environment **minus** every `ACP_PROXY_*`
 variable, plus `agents.<name>.env`, `_proxy/launch` `env`, and the prepare
 hook's `env`.
 
+### Workspace clean-up
+
+```yaml
+workspace_autoclean_days: 7   # -1 never (default), 0 when the session ends, N days after it ended
+```
+
+Session directories are the direct children of `workspace_root` (carrier runs
+each step in `<workspace_root>/<run_id>`). One is *live* while an open
+connection uses it as its `session/new` / `session/load` `cwd` (or a path
+below it) or as `config.workspace.dir`; a live directory is never deleted.
+
+- `-1`: nothing is ever deleted, and `_proxy/remove_workspace` is refused
+  (`reason: "disabled"`).
+- `0`: a directory is deleted as soon as the last connection using it ends.
+  **Warning**: if the same directory is reused across multiple connections —
+  for example, carrier reconnects after a network drop or resumes a run across
+  `waiting_quota` pauses — `0` deletes the directory after the first connection
+  ends, before the next one starts. Use `N > 0` whenever a directory may be
+  shared across connections. The startup sweep (and the hourly one) keeps a
+  directory for a **1-hour grace period**: one whose activity marker is newer
+  than an hour, or that has no marker yet (it gets one and waits an hour), is
+  not deleted, so a restarted proxy does not destroy work a client is about to
+  reconnect to. Only a connection ending (or `_proxy/remove_workspace`) deletes
+  a directory immediately.
+- `N > 0`: session activity is tracked in a sidecar marker
+  (`<workspace_root>/.acp-janitor/<name>`), written on session start, session
+  end, and each hourly sweep for live directories. A directory is deleted once
+  its marker is older than `N` days. Directories with no marker (created before
+  this feature was enabled) get one on the first sweep; the N-day clock starts
+  from then, so no directory is deleted before the proxy has observed it for at
+  least `N` days.
+
+Names starting with `.` are reserved for the proxy and rejected as workspace
+dirs (`.carrier-sync`, `.acp-janitor`, `.tmp-*`). The sweep never ages out a
+dot name or a symlink, with one exception: an orphan `.tmp-<name>` (its session
+directory is gone and `<name>` is not live) **is** removed by every sweep, with
+any `workspace_autoclean_days`, including `-1`, so leftovers of a crashed proxy
+do not pile up. A symlink is refused as `config.workspace.dir` and as a
+`session/new` / `session/load` `cwd` (also when a path component below the root
+is a link, or the path resolves outside the real `workspace_root`), and
+`_proxy/remove_workspace` refuses a symlink target with an error. A deleted
+directory's sync record goes with it.
+
+When `workspace_root` is configured the proxy sets `TMPDIR`, `TMP` and `TEMP`
+for each agent to `<workspace_root>/.tmp-<session-name>/` (a sibling of the
+session dir, created with mode 0700) **only when the launch has a
+`config.workspace.dir`**. Temp files are isolated from the workspace archive and
+are removed when the session ends regardless of `workspace_autoclean_days`.
+Without a workspace sync dir there is no sibling: `TMPDIR` is
+`<state_dir>/<connection>/.tmp`, which is removed at shutdown.
+
+The `.tmp-<name>` scratch dir is removed on session end **always**, by design:
+agents keep resume state in their home directories, not in `TMPDIR`, so nothing
+that must survive a session may be put there.
+
+Path checks for a `session/new` / `session/load` `cwd` (and a `cwd` chosen by
+the prepare hook) under `workspace_root`: a first component starting with `.` is
+refused (reserved), every existing component from the root down is `lstat`ed
+and any symlink, dangling ones included, is refused, and a `cwd` nested inside
+another live session's directory is refused. Remaining limit (TOCTOU): the
+check is not a lock, so an agent can still swap a component *inside its own*
+session directory for a link between the check and a later use; components
+directly under the root cannot be swapped by a session's agent.
+
+On shutdown the proxy waits at most 60 s for queued frames (e.g. a final upload
+notification), kills a running prepare hook and cancels a workspace restore in
+flight; stopping the process (SIGTERM/SIGINT) exits after 90 s at the latest.
+
 ### Dial mode
 
 ```yaml
@@ -196,7 +277,17 @@ commit, hostname, os, arch, tz}`. The client asks for a connection with
 a **data** socket to `<url>/connections/<connection_id>` which behaves exactly
 like a listen-mode `/acp` socket (`url`, if given, must be on the same origin;
 `resume: true` fails for an unknown connection instead of creating one).
-`_proxy/close {connection_id}` ends one. The control socket reconnects with
+`_proxy/close {connection_id}` ends one. `_proxy/remove_workspace {dir}`
+deletes a session directory directly in `workspace_root` once its run ended
+(`{removed: true}`, or `{removed: false, reason: "disabled" | "in use" |
+"absent" | "not a directory" | "error"}`; an invalid path or a symlink is a
+JSON-RPC error); it is honoured only when the machine enabled
+[workspace clean-up](#workspace-clean-up), and never for a directory an open
+connection still uses (liveness is the only guard). This method trusts the
+authenticated dial client (carrier) and removes the directory immediately,
+also right after a run ended and its activity marker was just touched; marker
+age is only checked by the sweep.
+The control socket reconnects with
 exponential backoff (`reconnect_s` … `reconnect_max_s`, with jitter) and stops
 for good when the client refuses the token (HTTP 401/403, close 4401/4403).
 
@@ -211,6 +302,49 @@ policy:
 Both default to `true`; `install` turns them off, so a remote client cannot
 choose commands or environment variables on your machine. String values may
 also be `file:PATH` (the file's trimmed contents).
+
+### Error reporting (Sentry, opt-in)
+
+Off by default. Set a DSN to report the proxy's own crashes and error log
+lines to Sentry (listen mode, `run` and `supervise`; other commands never
+report):
+
+| Environment | config.yaml | Default |
+|---|---|---|
+| `SENTRY_DSN` | `sentry.dsn` | empty = off |
+| `SENTRY_ENVIRONMENT` | `sentry.environment` | unset |
+| `SENTRY_TRACES_SAMPLE_RATE` | `sentry.traces_sample_rate` | `0` (no traces) |
+
+```yaml
+sentry:
+  dsn: env:ACP_PROXY_SENTRY_DSN   # or the DSN itself; SENTRY_DSN in the environment wins
+  environment: home-lab
+```
+
+The release is `acp-web-proxy@<version>+<commit>` (the commit stamped at
+build, `ACP_WEB_PROXY_COMMIT` in images). Events are flushed before the
+proxy, the runner or the supervisor exits, including the runner's exit to
+switch versions.
+
+The proxy relays frames with users' code, prompts and secrets, so reporting is
+deliberately narrow:
+
+- only uncaught exceptions, unhandled rejections and `error`-level log lines
+  (their message and a few structured fields such as `connection`, `agent`,
+  `code`, `err`; never `stderr` tails); no console, HTTP or fetch
+  breadcrumbs, no performance data unless you set a sample rate;
+- no frames, request bodies, headers, cookies, local variables, user data or
+  host name (all of the SDK's data collection is off);
+- every string is scrubbed before sending: the configured `tokens`, the
+  runner credential and poll token, `Bearer …`/`Basic …` values, JWTs, URL
+  query strings (pre-signed URLs), credentials in URLs, quoted JSON snippets
+  from parse errors and the home directory; values under keys such as
+  `token`, `authorization`, `credential`, `password` or `secret` are dropped.
+
+`SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` and
+`SENTRY_TRACES_SAMPLE_RATE` are removed from agents' environments, so an
+agent (or the tests it runs) does not report into the proxy's project; give an
+agent its own under `agents.<name>.env` if it needs one.
 
 ### Agent identity (carrier credential broker)
 
@@ -236,6 +370,26 @@ broker:
 Unset or empty (an `env:` reference to an unset variable): URLs are passed
 through untouched. Runners set this up themselves (see docs/runners.md).
 
+#### Read-only git credentials
+
+With `broker` set, the proxy also points git's credential helper for
+`https://github.com` at itself (`acp-web-proxy git-credential`, through
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` in the agent's
+environment, appended to any the environment already has; the agent's own
+git config is untouched, and `GIT_TERMINAL_PROMPT=0` unless set). When carrier
+marks a brokered server with `git_credentials` in
+`_meta.carrier.mcp_servers`, `session/new` writes that server's forwarder URL
+and grant to a per-connection file (0600, named in `ACP_GIT_CREDENTIALS_FILE`).
+When git needs credentials, the helper POSTs to
+`<forwarder>/mcp/proxy/<server>/git-credentials`; the forwarder adds the
+identity proof and carrier answers with a short-lived, read-only token for the
+step's repositories. So `git clone https://github.com/<owner>/<repo>.git`
+works for the agent while the token never enters its context, a URL or
+`.git/config`. The helper sends the grant only to the loopback forwarder and
+only for `https://github.com`; without a marked server it answers nothing and
+git fails as it would without credentials. Pushing is not covered: carrier
+hands out read access only.
+
 ## Relation to ACP's remote transport
 
 ACP's draft *Streamable HTTP & WebSocket transport* RFD defines `/acp`,
@@ -253,6 +407,10 @@ npm test          # vitest; uses a fake ACP agent (test/fixtures/fake-agent.mjs)
 npm run build     # also writes dist/build-info.json (version + git commit)
 npm run smoke     # end-to-end check of the built CLI (test/smoke.mjs)
 ```
+
+Build and typecheck use the native TypeScript 7 compiler installed as
+`@typescript/native`. Type-aware ESLint uses the TypeScript 6 compatibility
+package installed as `typescript` for its JavaScript compiler API.
 
 CI runs in tiers (`.github/workflows/ci.yml`): `pr-gate` on every PR and push
 (lint, typecheck, tests, actionlint, gitleaks, osv-scanner), `full-suite` on

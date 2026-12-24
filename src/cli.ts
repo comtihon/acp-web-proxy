@@ -6,8 +6,8 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { loadConfig, normalizeConfig, type ProxyConfig } from "./config.js";
-import { createLogger } from "./log.js";
-import { ConnectionRegistry, startServer } from "./server.js";
+import { createLogger, type Logger } from "./log.js";
+import { closeWithDeadline, ConnectionRegistry, startServer } from "./server.js";
 import { startDial, VERSION } from "./dial.js";
 import { detectAgents, KNOWN_AGENTS } from "./agents.js";
 import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, normalizeUrl, selfRevoke } from "./enroll.js";
@@ -17,8 +17,13 @@ import { deviceKeyFile, runRunner } from "./runner.js";
 import { supervise } from "./supervisor.js";
 import { BUILD } from "./buildinfo.js";
 import { pruneVersions, readVersions, updateSettings, writeVersions } from "./update.js";
-import { DeviceKey } from "./broker.js";
+import { DeviceKey, type PublicJwk } from "./broker.js";
 import { resolveSpawn } from "./spawnCommand.js";
+import { gitCredentialHelper } from "./gitCredential.js";
+import { addSentrySecrets, captureError, flushSentry, initSentry, readSentryBlock, reportingLogger, sentrySettings } from "./sentry.js";
+
+/** Overall bound on stopping (SIGTERM/SIGINT): after it the process exits regardless. */
+const STOP_DEADLINE_MS = 90 * 1000;
 
 const USAGE = `acp-web-proxy ${VERSION} — serve a local ACP agent over WebSocket
 
@@ -27,6 +32,8 @@ Connect this machine to carrier (installs a background service):
   acp-web-proxy status [--json]
   acp-web-proxy logs [-n 100]
   acp-web-proxy uninstall [--purge]
+  acp-web-proxy runner key [--device-key <f>]   print this machine's public device key (JSON)
+  acp-web-proxy git-credential get              git credential helper (set up for agents by the proxy)
   acp-web-proxy version
 
 Serve agents directly:
@@ -88,10 +95,9 @@ function say(line = ""): void {
 
 // ── serve (the original mode) ──────────────────────────────────────────────
 
-async function serve(args: Args): Promise<void> {
-  const log = createLogger();
+async function serve(args: Args, log: Logger): Promise<void> {
   let cfg: ProxyConfig;
-  const configPath = (args.config as string) || process.env.ACP_PROXY_CONFIG;
+  const configPath = serveConfigPath(args);
   if (configPath) {
     cfg = loadConfig(configPath);
   } else if (args.agent) {
@@ -106,6 +112,7 @@ async function serve(args: Args): Promise<void> {
     process.stderr.write(USAGE);
     process.exit(2);
   }
+  addSentrySecrets(...cfg.tokens, cfg.dial?.token);
 
   const registry = new ConnectionRegistry(cfg, log);
   const closers: Array<() => Promise<void>> = [];
@@ -123,11 +130,39 @@ async function serve(args: Args): Promise<void> {
     if (stopping) return;
     stopping = true;
     log.info("stopping", { signal: sig });
-    await Promise.allSettled(closers.map((c) => c()));
-    process.exit(0);
+    const done = await closeWithDeadline(closers, STOP_DEADLINE_MS);
+    if (!done) log.error("stop deadline passed; exiting", { deadline_ms: STOP_DEADLINE_MS });
+    await flushSentry();
+    process.exit(done ? 0 : 1);
   };
   process.on("SIGTERM", () => void stop("SIGTERM"));
   process.on("SIGINT", () => void stop("SIGINT"));
+}
+
+function serveConfigPath(args: Args): string | undefined {
+  return (args.config as string) || process.env.ACP_PROXY_CONFIG || undefined;
+}
+
+/**
+ * Error reporting for the long-running modes, started before anything else:
+ * settings from the environment and the `sentry:` block of the config file
+ * the mode reads; secrets known up front are registered for redaction.
+ */
+async function startReporting(cmd: string | undefined, args: Args, log: Logger): Promise<Logger> {
+  let block: unknown;
+  let mode: string;
+  if (cmd === undefined) {
+    mode = "serve";
+    block = readSentryBlock(serveConfigPath(args));
+    addSentrySecrets(typeof args.token === "string" ? args.token : undefined, process.env.ACP_PROXY_TOKEN);
+  } else {
+    const home = homeOf(args);
+    mode = cmd === "run" ? "runner" : "supervisor";
+    block = readSentryBlock(home.configFile);
+    addSentrySecrets(home.credentials()?.token, home.enrollment()?.poll_token);
+  }
+  await initSentry(sentrySettings(block), mode, log);
+  return reportingLogger(log);
 }
 
 // ── install ────────────────────────────────────────────────────────────────
@@ -172,12 +207,23 @@ export function runnerUpdates(previous: Record<string, unknown> | undefined, fla
   return updates;
 }
 
+/** `sentry:` of the existing config.yaml: error reporting set up on this machine, kept across reinstalls. */
+function existingSentry(home: Home): Record<string, unknown> | undefined {
+  try {
+    const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
+    return raw.sentry && typeof raw.sentry === "object" ? (raw.sentry as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function writeRunnerConfig(
   home: Home,
   carrierUrl: string,
   agents: Record<string, { command: string[] }>,
   deviceKey?: string,
   updates?: Record<string, unknown>,
+  sentry?: Record<string, unknown>,
 ): void {
   const names = Object.keys(agents);
   const cfg = {
@@ -193,6 +239,8 @@ function writeRunnerConfig(
     // Whether carrier may ask this machine to update acp-web-proxy, and from where.
     // Carrier cannot change this section.
     ...(updates ? { updates } : {}),
+    // Opt-in error reporting (see README, "Error reporting"); kept across reinstalls.
+    ...(sentry ? { sentry } : {}),
     agents,
   };
   home.ensure();
@@ -244,7 +292,7 @@ async function install(args: Args): Promise<void> {
   const cli = stableCliPath(args);
   // Kept across reinstalls unless --device-key names another file.
   const keyFile = typeof args["device-key"] === "string" ? String(args["device-key"]) : deviceKeyFile(home);
-  writeRunnerConfig(home, carrier.api, agents, keyFile !== join(home.dir, "device-key.json") ? keyFile : undefined, updates);
+  writeRunnerConfig(home, carrier.api, agents, keyFile !== join(home.dir, "device-key.json") ? keyFile : undefined, updates, existingSentry(home));
   // A reinstall picks the version to run: forget versions installed by self-update.
   writeVersions(home, {});
   pruneVersions(home, {});
@@ -355,6 +403,42 @@ async function uninstall(args: Args): Promise<void> {
   say(`Removed ${home.dir}.`);
 }
 
+// ── runner key ─────────────────────────────────────────────────────────────
+
+/** What `runner key` prints: the public device key and its RFC 7638 thumbprint, never the private half. */
+export function runnerKeyInfo(key: DeviceKey): { device_key: PublicJwk; device_key_thumbprint: string } {
+  const { kty, crv, x, y } = key.publicJwk;
+  return { device_key: { kty, crv, x, y }, device_key_thumbprint: key.thumbprint };
+}
+
+/**
+ * `runner key`: the public half of the device key the runner uses (created
+ * when missing), for an admin to list in a carrier definition repository's
+ * runner file so carrier approves this machine's enrollment automatically.
+ */
+function runnerCommand(args: Args): void {
+  const sub = args._[1];
+  if (sub !== "key") throw new Error(`usage: acp-web-proxy runner key [--home <dir>] [--device-key <file>]`);
+  const home = homeOf(args);
+  const file = typeof args["device-key"] === "string" ? String(args["device-key"]) : deviceKeyFile(home);
+  say(JSON.stringify(runnerKeyInfo(DeviceKey.loadOrCreate(file)), null, 2));
+}
+
+/**
+ * git credential helper (set up for agents by the proxy, see gitCredential.ts):
+ * read-only GitHub credentials from carrier's broker. Never fails git: a
+ * refusal is one line on stderr and no credentials.
+ */
+async function gitCredential(args: Args): Promise<void> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  try {
+    process.stdout.write(await gitCredentialHelper(args._[1], Buffer.concat(chunks).toString("utf8"), process.env));
+  } catch (err) {
+    process.stderr.write(`acp-web-proxy git-credential: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
@@ -366,21 +450,26 @@ async function main() {
     say(BUILD.commit ? `${VERSION} ${BUILD.commit}` : VERSION);
     return;
   }
+  const log = cmd === undefined || cmd === "run" || cmd === "supervise" ? await startReporting(cmd, args, createLogger()) : createLogger();
   switch (cmd) {
     case "install":
       return install(args);
     case "run":
-      return runRunner(homeOf(args), createLogger());
+      return runRunner(homeOf(args), log);
     case "supervise":
-      return supervise(homeOf(args), createLogger(), realpathSync(fileURLToPath(import.meta.url)));
+      return supervise(homeOf(args), log, realpathSync(fileURLToPath(import.meta.url)));
     case "status":
       return status(args);
     case "logs":
       return logs(args);
     case "uninstall":
       return uninstall(args);
+    case "runner":
+      return runnerCommand(args);
+    case "git-credential":
+      return gitCredential(args);
     case undefined:
-      return serve(args);
+      return serve(args, log);
     default:
       throw new Error(`unknown command '${cmd}'\n\n${USAGE}`);
   }
@@ -389,8 +478,10 @@ async function main() {
 // Only when executed, not when imported (tests import parseArgs).
 const invokedAs = process.argv[1] ? realpathSync(process.argv[1]) : "";
 if (invokedAs && invokedAs === realpathSync(fileURLToPath(import.meta.url))) {
-  main().catch((err) => {
+  main().catch(async (err) => {
     process.stderr.write(`acp-web-proxy: ${err instanceof Error ? err.message : String(err)}\n`);
+    captureError(err);
+    await flushSentry();
     process.exit(1);
   });
 }

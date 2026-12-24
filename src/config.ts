@@ -93,6 +93,12 @@ export interface ProxyConfig {
    */
   workspace_root?: string;
   /**
+   * Clean-up of session directories under `workspace_root` (see ./janitor.ts):
+   * -1 never (default), 0 as soon as the session ends, N>0 once the session
+   * ended (or the directory was last modified) more than N days ago.
+   */
+  workspace_autoclean_days: number;
+  /**
    * Agent identity for carrier's credential broker (see ./broker.ts): broker
    * URLs in session/new go through a loopback forwarder that adds the pod's
    * ServiceAccount token or a request proof signed with the device key.
@@ -111,10 +117,12 @@ export const DEFAULTS: Omit<ProxyConfig, "agents" | "default_agent"> = {
   state_dir: join(tmpdir(), "acp-web-proxy"),
   dial: null,
   broker: null,
+  workspace_autoclean_days: -1,
   policy: { allow_launch_env: true, allow_stdio_mcp: true },
 };
 
-function resolveEnv<T>(value: T, env: NodeJS.ProcessEnv): T {
+/** Replace `env:NAME` / `file:PATH` string values, recursively. */
+export function resolveEnv<T>(value: T, env: NodeJS.ProcessEnv): T {
   if (typeof value === "string") {
     if (value.startsWith("env:")) {
       const name = value.slice(4);
@@ -208,6 +216,7 @@ export function normalizeConfig(raw: Record<string, unknown>, env: NodeJS.Proces
     dial,
     broker: brokerSpec(r.broker),
     workspace_root: typeof r.workspace_root === "string" && r.workspace_root ? r.workspace_root : undefined,
+    workspace_autoclean_days: autocleanDays(r.workspace_autoclean_days),
     policy: {
       allow_launch_env: bool((r.policy as Record<string, unknown> | undefined)?.allow_launch_env, true),
       allow_stdio_mcp: bool((r.policy as Record<string, unknown> | undefined)?.allow_stdio_mcp, true),
@@ -226,6 +235,14 @@ function brokerSpec(v: unknown): BrokerSpec | null {
   const spec: BrokerSpec = { agent_token_file: str(b.agent_token_file), device_key_file: str(b.device_key_file) };
   if (spec.agent_token_file && spec.device_key_file) throw new Error("config: broker takes agent_token_file or device_key_file, not both");
   return spec.agent_token_file || spec.device_key_file ? spec : null;
+}
+
+function autocleanDays(v: unknown): number {
+  if (v === undefined || v === null) return DEFAULTS.workspace_autoclean_days;
+  if (typeof v !== "number" || !Number.isFinite(v) || (v < 0 && v !== -1)) {
+    throw new Error("config: workspace_autoclean_days must be -1 (never), 0 (when the session ends), or a positive number of days");
+  }
+  return v;
 }
 
 function bool(v: unknown, d: boolean): boolean {

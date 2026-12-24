@@ -22,7 +22,7 @@ rl.on("line", async (line) => {
   }
   switch (msg.method) {
     case "initialize":
-      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false }, agentInfo: { name: "fake", env: process.env.FAKE_MARK ?? null, cwd: process.cwd() } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false }, agentInfo: { name: "fake", env: process.env.FAKE_MARK ?? null, cwd: process.cwd(), gitCredentialsFile: process.env.ACP_GIT_CREDENTIALS_FILE ?? null, gitHelperKey: process.env.GIT_CONFIG_KEY_0 ?? null, tmpdir: process.env.TMPDIR ?? process.env.TMP ?? process.env.TEMP ?? null } } });
       break;
     case "session/new":
       send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1", _meta: { mcpServers: (msg.params?.mcpServers ?? []).map((s) => s.name), mcpUrls: (msg.params?.mcpServers ?? []).map((s) => s.url ?? null), carrier: msg.params?._meta?.carrier ?? null } } });

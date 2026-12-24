@@ -23,8 +23,8 @@
  * directory is restored before the agent starts and uploaded after every turn.
  */
 
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentSpec, ProxyConfig } from "./config.js";
 import { AgentProcess } from "./agentProcess.js";
@@ -35,6 +35,7 @@ import {
   parseWorkspaceSync,
   persistWorkspace,
   restoreWorkspace,
+  unsafeWorkspacePath,
   writeSyncRecord,
   type Manifest,
   type RestoreResult,
@@ -42,8 +43,13 @@ import {
 } from "./workspace.js";
 import type { Logger } from "./log.js";
 import { brokerForwarder } from "./broker.js";
+import { sessionDirName, type WorkspaceJanitor } from "./janitor.js";
+import { GIT_CREDENTIALS_FILE, gitCredentialEnv, gitCredentialSource, writeGitCredentialSource } from "./gitCredential.js";
 
 export class ReplayGapError extends Error {}
+
+/** Longest shutdown() waits for queued frames (a final upload notification) to reach the outbox. */
+export const SHUTDOWN_FLUSH_MS = 60 * 1000;
 
 type Sink = (frame: string, seq: number) => void;
 
@@ -73,6 +79,8 @@ export class Connection {
   private pending = new Map<string, string>();
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Set to true only after onClose completes, so liveWorkspaceDirs keeps the dir live during shutdown hooks. */
+  private released = false;
   private stateDir: string;
   private hookEnv: Record<string, string> = {};
   private workspace: WorkspaceSync | null = null;
@@ -80,11 +88,20 @@ export class Connection {
   /** The workspace as last synced with the archive; a turn's changes are counted against it. */
   private baseline: Manifest = {};
   onClose: (() => void) | null = null;
+  /** Session directories (direct children of `workspace_root`) this connection works in. */
+  private sessionDirs = new Set<string>();
+  /** The launch in flight, if any; shutdown() waits for it so no agent is spawned after the kill. */
+  private launching: Promise<string | null> | null = null;
+  /** Aborted by shutdown(): kills the prepare hook and cancels a restore in flight. */
+  private abort = new AbortController();
 
   constructor(
     private cfg: ProxyConfig,
     private log: Logger,
     id?: string,
+    private janitor?: WorkspaceJanitor | null,
+    /** Session dir names that OTHER open connections work in. */
+    private otherLiveDirs?: () => Set<string>,
   ) {
     this.id = id ?? randomUUID();
     this.stateDir = join(cfg.state_dir, this.id);
@@ -93,6 +110,49 @@ export class Connection {
   /** Client requests (prompt turns among them) the agent has not answered yet. */
   get inFlight(): number {
     return this.pending.size;
+  }
+
+  /** Names of the session directories under `workspace_root` this connection uses. */
+  get workspaceDirs(): ReadonlySet<string> {
+    return this.sessionDirs;
+  }
+
+  /**
+   * Mark `dir` as in use while this connection lives, so clean-up leaves it alone.
+   * Returns the session dir name (for awaitRemoval callers), or null.
+   * No-ops when the connection is already closed/released.
+   */
+  private async useDir(dir: string): Promise<string | null> {
+    if (this.closed || this.released) return null;
+    const name = this.cfg.workspace_root ? sessionDirName(this.cfg.workspace_root, dir) : null;
+    if (name) {
+      this.sessionDirs.add(name); // synchronous: liveness is set before the first await
+      // Awaited so the marker cannot land after a removal that ran meanwhile.
+      if (this.janitor) await this.janitor.markLive(name).catch(() => {});
+    }
+    return name;
+  }
+
+  /**
+   * Why `dir` must not be used when it lies under `workspace_root`, or null
+   * (also null outside the root: the callers decide about that). Refused: a
+   * reserved dot name, any symlink on the way, and a dir nested inside ANOTHER
+   * live session's dir (its agent could swap a component under us).
+   */
+  private dirProblem(dir: string): string | null {
+    const root = this.cfg.workspace_root;
+    if (!root) return null;
+    const rel = relative(resolve(root), resolve(dir));
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return null;
+    const parts = rel.split(/[\\/]/);
+    if (parts[0].startsWith(".")) return `${dir}: names starting with '.' are reserved for the proxy`;
+    const unsafe = unsafeWorkspacePath(root, dir);
+    if (unsafe) return unsafe;
+    const name = sessionDirName(root, dir);
+    if (name && parts.length > 1 && this.otherLiveDirs?.().has(name)) {
+      return `${dir} is inside the directory of another live session (${name})`;
+    }
+    return null;
   }
 
   get attached(): boolean {
@@ -169,6 +229,20 @@ export class Connection {
     this.emit(JSON.stringify({ jsonrpc: "2.0", method, params }));
   }
 
+  /** `flushed()`, but gives up after SHUTDOWN_FLUSH_MS so a hung upload cannot block shutdown forever. */
+  private async flushedBounded(): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((r) => {
+      timer = setTimeout(r, SHUTDOWN_FLUSH_MS);
+      timer.unref();
+    });
+    try {
+      await Promise.race([this.flushed(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Resolves once everything queued so far reached the outbox. */
   flushed(): Promise<void> {
     return this.outbound;
@@ -211,9 +285,21 @@ export class Connection {
       if (msg.id !== undefined && msg.method) this.respondError(msg.id, -32603, "agent process has exited", this.exitInfo());
       return;
     }
+    const wsErr = await this.ensureWorkspace(msg);
+    if (wsErr) {
+      if (msg.id !== undefined && msg.method) this.respondError(msg.id, -32603, wsErr);
+      return;
+    }
     if (msg.method && msg.id !== undefined && msg.id !== null) this.pending.set(idKey(msg.id), msg.method);
     const policed = this.applyPolicy(msg);
-    this.agent!.send((await this.applyBroker(policed ? (JSON.parse(policed) as JsonRpc) : msg)) ?? policed ?? text);
+    const sent = this.agent!.send((await this.applyBroker(policed ? (JSON.parse(policed) as JsonRpc) : msg)) ?? policed ?? text);
+    if (!sent) {
+      // The agent exited meanwhile: nobody will answer, so do not leave the client waiting.
+      if (msg.method && msg.id !== undefined && msg.id !== null) {
+        this.pending.delete(idKey(msg.id));
+        this.respondError(msg.id, -32603, "agent not running", this.exitInfo());
+      }
+    }
   }
 
   /** session/new|load with carrier broker URLs routed through the identity forwarder. */
@@ -223,6 +309,7 @@ export class Connection {
       const pending = brokerForwarder(this.cfg.broker, this.log);
       if (!pending) return null;
       const params = (await pending).rewriteSessionParams(msg.params);
+      await this.updateGitCredentials(msg.method, params);
       return params ? JSON.stringify({ ...msg, params }) : null;
     } catch (err) {
       this.log.error("broker forwarder unavailable; broker URLs passed through", { connection: this.id, err: String(err) });
@@ -230,24 +317,55 @@ export class Connection {
     }
   }
 
-  /** Create a session's working directory when it lies in the runner workspace. */
-  private ensureWorkspace(msg: JsonRpc): void {
-    const root = this.cfg.workspace_root;
-    if (!root || (msg.method !== "session/new" && msg.method !== "session/load")) return;
-    const cwd = (msg.params as { cwd?: unknown } | undefined)?.cwd;
-    if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
-    const rel = relative(resolve(root), resolve(cwd));
-    if (rel.startsWith("..") || isAbsolute(rel)) return;
+  /** Point the agent's git credential helper at this session's grant (gitCredential.ts), or at nothing. */
+  private async updateGitCredentials(method: string, params: Record<string, unknown> | null): Promise<void> {
+    const source = params ? gitCredentialSource(params) : null;
+    // A session/load that names no grant (a re-attach) keeps the session/new one.
+    if (!source && method === "session/load") return;
     try {
+      await writeGitCredentialSource(join(this.stateDir, GIT_CREDENTIALS_FILE), source);
+      if (source) this.log.info("git credentials available to the agent", { connection: this.id });
+    } catch (err) {
+      this.log.warn("could not set up git credentials", { connection: this.id, err: (err as Error).message });
+    }
+  }
+
+  /**
+   * Create a session's working directory when it lies in the runner workspace.
+   * Returns an error message when the directory must not be used (a symlink, or
+   * a path that leads out of the root), null otherwise.
+   */
+  private async ensureWorkspace(msg: JsonRpc): Promise<string | null> {
+    const root = this.cfg.workspace_root;
+    if (!root || (msg.method !== "session/new" && msg.method !== "session/load")) return null;
+    const cwd = (msg.params as { cwd?: unknown } | undefined)?.cwd;
+    if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+    const rel = relative(resolve(root), resolve(cwd));
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || rel.startsWith("../") || isAbsolute(rel)) return null;
+    // Reserved dot names, symlinks and nesting in another live session: refused before it is marked live or created.
+    const unsafe = this.dirProblem(cwd);
+    if (unsafe) {
+      this.log.warn("session cwd refused", { connection: this.id, cwd, reason: unsafe });
+      return `session cwd refused: ${unsafe}`;
+    }
+    // useDir marks this connection live synchronously before we await the lock,
+    // so the liveness check in doRemove() sees us and skips the removal.
+    const name = await this.useDir(cwd);
+    if (name && this.janitor) await this.janitor.awaitRemoval(name);
+    if (this.closed) return null; // connection shut down while waiting for removal
+    try {
+      if (!existsSync(cwd) && msg.method === "session/load") {
+        this.log.warn("session/load cwd no longer exists (may have been cleaned up); creating empty", { connection: this.id, cwd });
+      }
       mkdirSync(cwd, { recursive: true });
     } catch (err) {
       this.log.warn("could not create session directory", { connection: this.id, cwd, err: String(err) });
     }
+    return null;
   }
 
   /** The frame to send instead of the client's, when policy changes it. */
   private applyPolicy(msg: JsonRpc): string | null {
-    this.ensureWorkspace(msg);
     if (this.cfg.policy.allow_stdio_mcp) return null;
     if (msg.method !== "session/new" && msg.method !== "session/load") return null;
     const params = msg.params as { mcpServers?: Array<Record<string, unknown>> } | undefined;
@@ -291,7 +409,7 @@ export class Connection {
         return;
       case "_proxy/shutdown":
         this.respond(msg.id, {});
-        await this.flushed();
+        await this.flushedBounded();
         await this.shutdown("client request");
         return;
       default:
@@ -301,8 +419,17 @@ export class Connection {
 
   // ── agent lifecycle ──────────────────────────────────────────────────────
 
-  /** Start the agent; returns an error message or null. */
-  private async launch(params: Record<string, unknown>): Promise<string | null> {
+  /** Start the agent; returns an error message or null. The promise is tracked so shutdown() can await it. */
+  private launch(params: Record<string, unknown>): Promise<string | null> {
+    const p = this.doLaunch(params);
+    this.launching = p;
+    void p.then(() => undefined, () => undefined).then(() => {
+      if (this.launching === p) this.launching = null;
+    });
+    return p;
+  }
+
+  private async doLaunch(params: Record<string, unknown>): Promise<string | null> {
     const name = (params.agent as string | undefined) ?? this.cfg.default_agent;
     const spec: AgentSpec | undefined = this.cfg.agents[name];
     if (!spec) return `unknown agent '${name}' (available: ${Object.keys(this.cfg.agents).join(", ")})`;
@@ -334,19 +461,56 @@ export class Connection {
     const ws = parseWorkspaceSync((launchConfig as Record<string, unknown>).workspace, this.cfg.workspace_root);
     if (typeof ws === "string") return ws;
     if (ws) {
+      // useDir marks this connection live synchronously before the lock await,
+      // so the liveness check in doRemove() sees us and skips the removal.
+      const wsName = await this.useDir(ws.dir);
+      if (wsName && this.janitor) await this.janitor.awaitRemoval(wsName);
+      if (this.closed) return "connection was shut down";
       try {
-        this.restored = await restoreWorkspace(ws, this.stateDir);
+        this.restored = await restoreWorkspace(ws, this.stateDir, this.abort.signal);
       } catch (e) {
         this.log.error("workspace restore failed", { connection: this.id, dir: ws.dir, err: String(e) });
         return `workspace restore failed: ${(e as Error).message}`;
       }
+      if (this.closed) return "connection was shut down";
       this.workspace = ws;
       this.baseline = this.restored.baseline;
       this.log.info("workspace ready", { connection: this.id, dir: ws.dir, restore: this.restored.outcome, files: this.restored.files });
     }
 
+    // Per-session temp dir: set TMPDIR/TMP/TEMP to a sibling of the session dir
+    // (<workspace_root>/.tmp-<name>/) so agent temp files are removed with the session
+    // and never archived as part of the workspace.  Setting this before the prepare
+    // hook runs ensures hooks also get the redirected temp dir.
+    // With -1 (no clean-up) the sibling is created but never automatically removed;
+    // recommend N>0 when TMPDIR relocation is used.
+    // Fallback when no workspace sync dir is known: use stateDir/.tmp (removed at
+    // connection shutdown; contents may be lost on a proxy crash).
+    if (this.cfg.workspace_root) {
+      const wsName = ws ? sessionDirName(this.cfg.workspace_root, ws.dir) : null;
+      const sessionTmp = wsName
+        ? join(this.cfg.workspace_root, `.tmp-${wsName}`)
+        : join(this.stateDir, ".tmp");
+      try {
+        mkdirSync(sessionTmp, { recursive: true, mode: 0o700 });
+      } catch {
+        /* best effort */
+      }
+      this.hookEnv.TMPDIR = sessionTmp;
+      this.hookEnv.TMP = sessionTmp;
+      this.hookEnv.TEMP = sessionTmp;
+    }
+
+    // Track spec.cwd as a live workspace dir so clean-up leaves it alone.
+    if (cwd) {
+      const specCwdName = await this.useDir(cwd);
+      if (specCwdName && this.janitor) await this.janitor.awaitRemoval(specCwdName);
+      if (this.closed) return "connection was shut down";
+    }
+
     if (spec.hooks?.prepare) {
-      const res = await runHook(spec.hooks.prepare, JSON.stringify(launchConfig), { ...this.hookEnv, ...callerEnv }, cwd);
+      const res = await runHook(spec.hooks.prepare, JSON.stringify(launchConfig), { ...this.hookEnv, ...callerEnv }, cwd, this.abort.signal);
+      if (this.closed) return "connection was shut down";
       if (res.code !== 0) {
         this.log.error("prepare hook failed", { connection: this.id, code: res.code, stderr: res.stderr.slice(-2000) });
         return `prepare hook failed (exit ${res.code}${res.timedOut ? ", timed out" : ""}): ${res.stderr.slice(-2000)}`;
@@ -355,14 +519,32 @@ export class Connection {
         const out = parsePrepareOutput(res.stdout);
         if (out.command?.length) command = out.command;
         if (out.args?.length) command = [...command, ...out.args];
-        if (out.cwd) cwd = out.cwd;
+        if (out.cwd) {
+          cwd = resolve(out.cwd);
+          // The hook's cwd gets the checks a session cwd gets, before it is marked live or used.
+          const bad = this.dirProblem(cwd);
+          if (bad) {
+            this.log.warn("prepare hook cwd refused", { connection: this.id, cwd, reason: bad });
+            return `prepare hook cwd refused: ${bad}`;
+          }
+          const hookCwdName = await this.useDir(cwd);
+          if (hookCwdName && this.janitor) await this.janitor.awaitRemoval(hookCwdName);
+          if (this.closed) return "connection was shut down";
+          // Error if the cwd the hook selected does not exist (the hook is responsible for creating it).
+          if (!existsSync(cwd)) return `prepare hook set a cwd that does not exist: ${cwd}`;
+        }
         extraEnv = out.env ?? {};
       } catch (e) {
         return String((e as Error).message);
       }
     }
 
-    const env = { ...this.hookEnv, ...callerEnv, ...extraEnv };
+    const env: Record<string, string> = { ...this.hookEnv, ...callerEnv, ...extraEnv };
+    if (this.cfg.broker?.device_key_file || this.cfg.broker?.agent_token_file) {
+      // git asks the proxy for credentials; the file is filled at session/new.
+      Object.assign(env, gitCredentialEnv(join(this.stateDir, GIT_CREDENTIALS_FILE), env));
+    }
+    if (this.closed) return "connection was shut down";
     this.log.info("launching agent", { connection: this.id, agent: name, command: command[0] });
     const agent = new AgentProcess({ command, env, cwd });
     this.agent = agent;
@@ -448,24 +630,49 @@ export class Connection {
   async shutdown(reason: string): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.abort.abort(); // kills a running prepare hook and cancels a restore, so the launch ends fast
     this.clearIdle();
     this.log.info("shutting down connection", { connection: this.id, reason });
     const spec = this.agentName ? this.cfg.agents[this.agentName] : undefined;
-    if (this.agent) await this.agent.kill();
-    if (spec?.hooks?.shutdown) {
-      const res = await runHook(spec.hooks.shutdown, JSON.stringify({ reason }), this.hookEnv);
-      if (res.code !== 0) this.log.error("shutdown hook failed", { connection: this.id, stderr: res.stderr.slice(-2000) });
-    }
     try {
-      rmSync(this.stateDir, { recursive: true, force: true });
-    } catch {
-      /* best effort */
+      // A launch in flight sees `closed` and aborts before spawning; wait for it so
+      // nothing is started after the kill and the dir stays live until it is done.
+      await this.launching?.catch(() => undefined);
+      // Kill first: a hung upload must not keep the agent alive. Queued frames
+      // (e.g. the workspace upload notification) still reach the outbox; the wait
+      // for them is bounded.
+      try {
+        if (this.agent) await this.agent.kill();
+      } catch (err) {
+        this.log.warn("could not kill agent", { connection: this.id, err: String(err) });
+      }
+      await this.flushedBounded();
+      if (spec?.hooks?.shutdown) {
+        const res = await runHook(spec.hooks.shutdown, JSON.stringify({ reason }), this.hookEnv);
+        if (res.code !== 0) this.log.error("shutdown hook failed", { connection: this.id, stderr: res.stderr.slice(-2000) });
+      }
+      try {
+        rmSync(this.stateDir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+    } catch (err) {
+      this.log.warn("error during connection shutdown", { connection: this.id, err: String(err) });
+    } finally {
+      // Mark released before onClose so liveWorkspaceDirs no longer includes this
+      // connection's dirs, allowing sessionEnded (called from onClose) to delete them.
+      this.released = true;
+      this.onClose?.();
     }
-    this.onClose?.();
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /** True after all shutdown work is done and onClose has been notified. */
+  get isReleased(): boolean {
+    return this.released;
   }
 }
 
@@ -485,12 +692,16 @@ function changeList(diff: { added: string[]; modified: string[]; deleted: string
   };
 }
 
+const PROXY_SENTRY_ENV = new Set(["SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE", "SENTRY_TRACES_SAMPLE_RATE"]);
+
 /** The proxy's own environment minus its secrets. */
-function baseEnv(): Record<string, string> {
+export function baseEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
     if (k.startsWith("ACP_PROXY_")) continue;
+    // The proxy's own error reporting: an agent's (or its tests') errors must not land in it.
+    if (PROXY_SENTRY_ENV.has(k)) continue;
     out[k] = v;
   }
   return out;

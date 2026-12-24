@@ -30,7 +30,8 @@ npx -y github:comtihon/acp-web-proxy install https://carrier.example.com
    past its tool timeout.
 
 Other commands: `status [--json]`, `logs [-n N]`, `uninstall [--purge]`,
-`run` (what the service executes).
+`runner key` (prints the public device key, below), `run` (what the service
+executes).
 
 Home directory (`ACP_WEB_PROXY_HOME` overrides):
 
@@ -49,14 +50,15 @@ Files: `config.yaml`, `credentials.json` (0600), `enrollment.json`,
 runner                                   carrier                              user (carrier UI)
 POST /api/v1/acp/runners/enrollments ──► pending enrollment
   {hostname, os, arch, tz, version,      ◄── {enrollment_id, poll_token, code,
-   agents, default_agent}                     expires_at, interval_s, approve_url?}
+   agents, default_agent, device_key}         expires_at, interval_s, approve_url?}
 prints "enter 482 913"
                                                                               opens Runners → Approve device,
                                          POST …/enrollments/lookup {code} ◄── types 482913
                                          ──► {enrollment: hostname, os, agents, ip, …}
                                          POST …/enrollments/{id}/approve ◄── Approve (name, visibility, agents)
                                               {code, name, visibility, team_id, agents}
-GET …/enrollments/{id}/poll ─────────►   (Authorization: Bearer <poll_token>)
+GET …/enrollments/{id}/poll ─────────►   (Authorization: Bearer <poll_token>,
+                                          X-Carrier-Proof: <device-key proof, ath = hash of poll_token>)
   ◄── {status: "approved", runner_id, runner_name, token}   (once; afterwards 410)
 ```
 
@@ -73,6 +75,27 @@ GET …/enrollments/{id}/poll ─────────►   (Authorization: B
 
 Poll statuses: `pending`, `approved` (with token), `denied`, `expired`;
 HTTP 410 once the token was handed out, 404 for an unknown enrollment.
+
+### Pre-authorised machines
+
+Carrier approves an enrollment on its own, without the number, when one of
+its definition repositories lists this machine's device key in a runner file.
+Every poll carries an `X-Carrier-Proof` (see below) signed with the device key
+sent as `device_key`, with `htm: GET`, `htu` = the poll URL and `ath` =
+base64url SHA-256 of the poll token, so carrier knows the poller holds the
+private key. To pre-authorise a machine, run `acp-web-proxy runner key` on it
+(`--home` / `--device-key` as for `install`; the key is created when missing)
+and paste the output into the runner file. It prints JSON:
+
+```json
+{
+  "device_key": { "kty": "EC", "crv": "P-256", "x": "…", "y": "…" },
+  "device_key_thumbprint": "<RFC 7638 thumbprint>"
+}
+```
+
+It prints only the public key. A carrier without definition repositories
+ignores the header and waits for the number as before.
 
 ## Runner credential
 
@@ -108,6 +131,11 @@ carrier: 404; carrier holds another key: 403) requests go without proof, which
 carrier accepts until it enforces agent identity. Replacing a key that carrier
 already holds needs a proof from the old one: delete the runner and install
 again (`--reenroll`).
+
+The same forwarder serves git: agents on a runner get a credential helper for
+`https://github.com` that fetches a read-only token from carrier when git
+needs one (README, *Read-only git credentials*). The token is minted per
+request against the step's grant and is never written to disk.
 
 ## Control socket
 
@@ -214,6 +242,26 @@ still answer permission requests automatically during a run, as they do in
 pods: connect a machine only for agents you are happy to let carrier's
 workflows drive.
 
+## Error reporting
+
+A runner can report its own crashes and error log lines to Sentry. It is off
+unless a DSN is set, either in the service's environment (`SENTRY_DSN`,
+`SENTRY_ENVIRONMENT`) or in `config.yaml`:
+
+```yaml
+sentry:
+  dsn: https://<key>@o0.ingest.sentry.io/<project>
+  environment: my-laptop
+```
+
+`install` keeps an existing `sentry:` block when it rewrites `config.yaml`.
+The supervisor and the runner it starts both report (tagged `mode:
+supervisor` / `mode: runner`): rollbacks and crash loops show up as errors,
+and queued events are flushed before either exits. The runner credential,
+the poll token and the device key never leave the machine: see
+[Error reporting](../README.md#error-reporting-sentry-opt-in) for what is
+sent and what is scrubbed.
+
 ## Isolation between agents on one machine
 
 Carrier scopes grants **per agent definition**: each step gets its own agent
@@ -255,6 +303,14 @@ upload wins. A turn that changed no files skips the upload
 the added/modified/deleted paths. On relaunch, a non-empty directory is kept
 unless the archive's version moved since this runner last synced it (the record
 in `<workspace_root>/.carrier-sync/`) — then it is `replaced` by the archive.
+
+Run directories are kept by default. To bound the disk they take, set
+`workspace_autoclean_days` in `config.yaml` and restart the runner: `7`
+deletes a run's directory a week after its last session ended (swept at
+startup and hourly), `0` as soon as a session ends, `-1` (default) never. With
+it enabled, carrier also asks the runner to delete a run's directory when the
+run finishes (`_proxy/remove_workspace`). A directory an agent is working in
+is never deleted. See the README, *Workspace clean-up*.
 
 ## Usage limits
 

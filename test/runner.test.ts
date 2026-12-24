@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,7 +12,8 @@ import { resolveSpawn } from "../src/spawnCommand.js";
 import { connectUrl, createEnrollment, discoverCarrier, normalizeUrl, pollEnrollment } from "../src/enroll.js";
 import { Home } from "../src/home.js";
 import { launchdPlist, systemdUnit, windowsLauncher } from "../src/service.js";
-import { parseArgs } from "../src/cli.js";
+import { parseArgs, runnerKeyInfo } from "../src/cli.js";
+import { DeviceKey, jwkThumbprint } from "../src/broker.js";
 import { silentLogger } from "../src/log.js";
 
 const FAKE = resolve(__dirname, "fixtures/fake-agent.mjs");
@@ -58,6 +59,19 @@ async function fakeCarrier(onConnection: (ws: WebSocket, req: http.IncomingMessa
   closers.push(() => new Promise<void>((r) => { for (const c of wss.clients) c.terminate(); wss.close(); server.close(() => r()); }));
   return { port: () => (server.address() as { port: number }).port, server };
 }
+
+describe("built package", () => {
+  it("loads the published entry point as Node ESM and emits its declarations", () => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", 'import { startServer } from "./dist/index.js";'], {
+      cwd: resolve(__dirname, ".."),
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(resolve(__dirname, "../dist/index.d.ts"), "utf8")).toContain("startServer");
+  });
+});
 
 describe("spawn on Windows", () => {
   it("runs .cmd shims through cmd.exe with escaped arguments", () => {
@@ -245,10 +259,11 @@ describe("service definitions", () => {
 
 /** carrier's enrollment + runner endpoints, just enough for `run`. */
 async function fakeCarrierHttp() {
-  const state = { approved: false, registered: null as any };
+  const state = { approved: false, registered: null as any, pollProofs: [] as Array<string | undefined> };
   const server = http.createServer((req, res) => {
     const url = req.url ?? "";
     if (req.method === "GET" && url.endsWith("/poll")) {
+      state.pollProofs.push(req.headers["x-carrier-proof"] as string | undefined);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(state.approved ? { status: "approved", runner_id: "r1", runner_name: "test-laptop", token: "r1.secret" } : { status: "pending" }));
       return;
@@ -277,6 +292,33 @@ async function fakeCarrierHttp() {
   return { state, url: () => `http://127.0.0.1:${(server.address() as { port: number }).port}` };
 }
 
+describe("acp-web-proxy runner key", () => {
+  it("returns only the public key and its thumbprint", () => {
+    const key = DeviceKey.generate();
+    const info = runnerKeyInfo(key);
+    expect(info).toEqual({ device_key: key.publicJwk, device_key_thumbprint: jwkThumbprint(key.publicJwk) });
+    expect(Object.keys(info.device_key).sort()).toEqual(["crv", "kty", "x", "y"]);
+    expect(info.device_key).not.toHaveProperty("d");
+  });
+
+  it("prints the runner's device key as JSON, creating it when missing, without private fields", () => {
+    if (!existsSync(CLI)) throw new Error("run `npm run build` first");
+    const dir = mkdtempSync(join(tmpdir(), "acpwp-home-"));
+    const home = new Home(dir);
+    const run = () => spawnSync(process.execPath, [CLI, "runner", "key", "--home", dir], { encoding: "utf8", env: { ...process.env, ACP_WEB_PROXY_DEVICE_KEY: "" } });
+    const r = run();
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toMatch(/"d"/);
+    const out = JSON.parse(r.stdout) as { device_key: Record<string, unknown>; device_key_thumbprint: string };
+    expect(Object.keys(out).sort()).toEqual(["device_key", "device_key_thumbprint"]);
+    expect(out.device_key).not.toHaveProperty("d");
+    const key = DeviceKey.loadOrCreate(home.deviceKeyFile);
+    expect(out).toEqual({ device_key: key.publicJwk, device_key_thumbprint: key.thumbprint });
+    // The same key on every call.
+    expect(JSON.parse(run().stdout) as unknown).toEqual(out);
+  });
+});
+
 describe("acp-web-proxy run", () => {
   it("waits for approval, stores the credential and connects", async () => {
     if (!existsSync(CLI)) throw new Error("run `npm run build` first");
@@ -290,6 +332,11 @@ describe("acp-web-proxy run", () => {
     closers.push(() => { child.kill("SIGTERM"); });
     await until(() => home.status()?.state === "waiting_for_approval", 8000);
     expect(home.status()?.code).toBe("123456");
+    // The poll proves possession of the device key install created.
+    await until(() => carrier.state.pollProofs.length > 0, 8000);
+    const proof = carrier.state.pollProofs[0]!;
+    const header = JSON.parse(Buffer.from(proof.split(".")[0], "base64url").toString()) as { jwk: unknown };
+    expect(header.jwk).toEqual(DeviceKey.loadOrCreate(home.deviceKeyFile).publicJwk);
     carrier.state.approved = true;
     await until(() => home.status()?.state === "connected", 15000);
     expect(home.status()).toMatchObject({ runner_id: "r1", runner_name: "test-laptop", agents: ["fake"] });

@@ -42,8 +42,10 @@
 #   workflow_run  CI finished green on a Dependabot (`dependabot/...`) or
 #                 carrier (`carrier/...`) branch: decide for that PR,
 #                 pinned to the head CI tested.
-#   (no pull_request_target: GitHub refuses it in public repositories unless
-#                 a policy allows it. The schedule sees a new label soon enough.)
+#   workflow_run  carrier added `carrier-approved` (carrier-approved.yml
+#                 finished): decide for that PR with every check of the sweep.
+#                 Not pull_request_target: GitHub refuses it in public
+#                 repositories unless a policy allows it.
 #   schedule      sweep every ten minutes, also by hand (workflow_dispatch): catches lost
 #                 merge runs (cancelled, GitHub outage) and labels whose
 #                 run was lost. It merges every qualifying PR that
@@ -54,7 +56,7 @@ name: Dependabot merge
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["CI", "Carrier approved"]
     types: [completed]
   schedule:
     - cron: "*/10 * * * *"
@@ -92,7 +94,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BASE: main
-          EVENT: ${{ github.event_name }}
+          # What started this: `ci` (green on HEAD_SHA), `approval`, or a sweep.
+          # Anything but ci.yml proves nothing about CI, so it counts as an approval.
+          EVENT: >-
+            ${{ github.event_name != 'workflow_run' && 'sweep' ||
+            github.event.workflow_run.path == '.github/workflows/ci.yml' && 'ci' || 'approval' }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           # carrier's GitHub App: the only author of carrier's own PRs and the
@@ -141,7 +147,7 @@ jobs:
                     | sort_by(.created_at) | last | .conclusion // "none"'
           }
 
-          if [ "$EVENT" = workflow_run ]; then
+          if [ "$EVENT" != sweep ]; then
             numbers=$(gh api "repos/$GH_REPO/pulls?state=open&base=$BASE&head=${GH_REPO%%/*}:$HEAD_BRANCH" --jq '.[].number')
             [ -n "$numbers" ] || summary "no open PR for $HEAD_BRANCH"
           else
@@ -150,8 +156,18 @@ jobs:
             done)
           fi
 
+          # Right after the label GitHub may still compute whether PR $1 can be
+          # merged, or a check may be running: wait up to two minutes.
+          settle() {
+            for _ in $(seq 12); do
+              case "$(gh pr view "$1" --json mergeStateStatus --jq .mergeStateStatus)" in CLEAN | DIRTY) return ;; esac
+              sleep 10
+            done
+          }
+
           merged=0
           for number in $numbers; do
+            [ "$EVENT" != approval ] || settle "$number"
             pr=$(gh api "repos/$GH_REPO/pulls/$number")
             author=$(jq -r .user.login <<<"$pr")
             head=$(jq -r .head.sha <<<"$pr")
@@ -166,7 +182,7 @@ jobs:
               summary "#$number by $author ($head_repo:$head_ref): neither a Dependabot PR nor carrier's own on a carrier/ branch here"
               continue
             fi
-            if [ "$EVENT" = workflow_run ]; then
+            if [ "$EVENT" = ci ]; then
               # Only the exact commit this CI run passed on.
               if [ "$head" != "$HEAD_SHA" ]; then summary "#$number moved on since CI ran ($HEAD_SHA -> $head): its next CI run decides"; continue; fi
             else
@@ -186,7 +202,7 @@ jobs:
               summary "#$number: merge refused, left open"
               echo "::warning::#$number: merge refused, left open"
               # A sweep goes on with the other PRs; a single-PR run fails visibly.
-              [ "$EVENT" != workflow_run ] || exit 1
+              [ "$EVENT" = sweep ] || exit 1
             fi
           done
           echo "merged=$merged" >> "$GITHUB_OUTPUT"

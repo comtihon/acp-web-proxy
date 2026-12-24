@@ -27,7 +27,7 @@ updates:
         applies-to: version-updates
         update-types: [minor, patch]
 
-  # Base image of the Dockerfile (node:22-slim).
+  # Base image of the Dockerfile (node:<major>-slim).
   - package-ecosystem: docker
     directory: /
     schedule:

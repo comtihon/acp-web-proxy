@@ -304,6 +304,14 @@ the added/modified/deleted paths. On relaunch, a non-empty directory is kept
 unless the archive's version moved since this runner last synced it (the record
 in `<workspace_root>/.carrier-sync/`) — then it is `replaced` by the archive.
 
+Run directories are kept by default. To bound the disk they take, set
+`workspace_autoclean_days` in `config.yaml` and restart the runner: `7`
+deletes a run's directory a week after its last session ended (swept at
+startup and hourly), `0` as soon as a session ends, `-1` (default) never. With
+it enabled, carrier also asks the runner to delete a run's directory when the
+run finishes (`_proxy/remove_workspace`). A directory an agent is working in
+is never deleted. See the README, *Workspace clean-up*.
+
 ## Usage limits
 
 When a subscription agent runs out of quota, carrier parks the step

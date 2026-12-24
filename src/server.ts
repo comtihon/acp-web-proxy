@@ -22,6 +22,7 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { ProxyConfig } from "./config.js";
 import { Connection, ReplayGapError } from "./connection.js";
 import type { Logger } from "./log.js";
+import { WorkspaceJanitor } from "./janitor.js";
 
 export const CLOSE_REPLAY_GAP = 4409;
 export const CLOSE_UNKNOWN_CONNECTION = 4404;
@@ -39,15 +40,54 @@ export function tokenOk(header: string | undefined, tokens: string[]): boolean {
   });
 }
 
+/** Run `closers`; true when they finished, false when `deadlineMs` passed first. */
+export async function closeWithDeadline(closers: Array<() => Promise<void>>, deadlineMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((r) => {
+    timer = setTimeout(() => r(false), deadlineMs);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([Promise.allSettled(closers.map((c) => c())).then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class ConnectionRegistry {
   readonly connections = new Map<string, Connection>();
-  constructor(private cfg: ProxyConfig, private log: Logger) {}
+  /** Clean-up of session directories under `workspace_root`; null without one. */
+  readonly janitor: WorkspaceJanitor | null;
+  constructor(private cfg: ProxyConfig, private log: Logger) {
+    this.janitor = cfg.workspace_root
+      ? new WorkspaceJanitor(cfg.workspace_root, cfg.workspace_autoclean_days, () => this.liveWorkspaceDirs(), log)
+      : null;
+    if (cfg.workspace_autoclean_days >= 0 && !cfg.workspace_root) {
+      log.warn("workspace_autoclean_days is set but workspace_root is not configured; autoclean has no effect");
+    }
+  }
 
   open(id?: string): Connection {
-    const conn = new Connection(this.cfg, this.log, id);
+    const conn: Connection = new Connection(this.cfg, this.log, id, this.janitor, () => this.liveWorkspaceDirs(conn));
     this.connections.set(conn.id, conn);
-    conn.onClose = () => this.connections.delete(conn.id);
+    conn.onClose = () => {
+      this.connections.delete(conn.id);
+      if (this.janitor && conn.workspaceDirs.size > 0) {
+        void this.janitor.sessionEnded(conn.workspaceDirs).catch((err) => {
+          this.log.warn("workspace clean-up failed", { connection: conn.id, err: String(err) });
+        });
+      }
+    };
     return conn;
+  }
+
+  /** Session directories some open connection works in. */
+  liveWorkspaceDirs(except?: Connection): Set<string> {
+    const live = new Set<string>();
+    // Use isReleased (not isClosed) so dirs remain live during shutdown hooks,
+    // preventing the janitor from deleting them between closed=true and onClose.
+    for (const c of this.connections.values()) if (c !== except && !c.isReleased) for (const d of c.workspaceDirs) live.add(d);
+    return live;
   }
 
   get(id: string): Connection | undefined {
@@ -62,6 +102,7 @@ export class ConnectionRegistry {
 
   async shutdownAll(reason: string): Promise<void> {
     await Promise.all([...this.connections.values()].map((c) => c.shutdown(reason)));
+    await this.janitor?.close();
   }
 }
 
@@ -112,6 +153,7 @@ export interface ListenHandle {
 export function startServer(cfg: ProxyConfig, log: Logger, registry = new ConnectionRegistry(cfg, log)): Promise<ListenHandle> {
   if (!cfg.listen) throw new Error("listen mode is disabled");
   const { host, port, path } = cfg.listen;
+  registry.janitor?.start();
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");

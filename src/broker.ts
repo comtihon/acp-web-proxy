@@ -94,7 +94,7 @@ export class DeviceKey {
 
   static fromJwk(jwk: Record<string, unknown>): DeviceKey {
     if (jwk.kty !== "EC" || jwk.crv !== "P-256" || typeof jwk.d !== "string") throw new Error("device key must be a private EC P-256 JWK");
-    return new DeviceKey(createPrivateKey({ key: jwk as never, format: "jwk" }));
+    return new DeviceKey(createPrivateKey({ key: jwk, format: "jwk" }));
   }
 
   /** Read the key at `file`, or create it there (owner-only) when missing. */

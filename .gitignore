@@ -2,3 +2,6 @@ node_modules
 dist
 *.log
 coverage
+
+# graphify code graph: published as a GitHub Actions artifact (.github/workflows/graphify.yml), never committed
+/graphify-out/

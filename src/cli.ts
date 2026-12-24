@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { loadConfig, normalizeConfig, type ProxyConfig } from "./config.js";
 import { createLogger, type Logger } from "./log.js";
-import { ConnectionRegistry, startServer } from "./server.js";
+import { closeWithDeadline, ConnectionRegistry, startServer } from "./server.js";
 import { startDial, VERSION } from "./dial.js";
 import { detectAgents, KNOWN_AGENTS } from "./agents.js";
 import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, normalizeUrl, selfRevoke } from "./enroll.js";
@@ -21,6 +21,9 @@ import { DeviceKey, type PublicJwk } from "./broker.js";
 import { resolveSpawn } from "./spawnCommand.js";
 import { gitCredentialHelper } from "./gitCredential.js";
 import { addSentrySecrets, captureError, flushSentry, initSentry, readSentryBlock, reportingLogger, sentrySettings } from "./sentry.js";
+
+/** Overall bound on stopping (SIGTERM/SIGINT): after it the process exits regardless. */
+const STOP_DEADLINE_MS = 90 * 1000;
 
 const USAGE = `acp-web-proxy ${VERSION} — serve a local ACP agent over WebSocket
 
@@ -127,9 +130,10 @@ async function serve(args: Args, log: Logger): Promise<void> {
     if (stopping) return;
     stopping = true;
     log.info("stopping", { signal: sig });
-    await Promise.allSettled(closers.map((c) => c()));
+    const done = await closeWithDeadline(closers, STOP_DEADLINE_MS);
+    if (!done) log.error("stop deadline passed; exiting", { deadline_ms: STOP_DEADLINE_MS });
     await flushSentry();
-    process.exit(0);
+    process.exit(done ? 0 : 1);
   };
   process.on("SIGTERM", () => void stop("SIGTERM"));
   process.on("SIGINT", () => void stop("SIGINT"));

@@ -1,0 +1,34 @@
+# Full CI: adding the label `full-ci` to a PR starts ci.yml on its branch by
+# hand (workflow_dispatch): both tiers and the release dry run. Later pushes to
+# a labelled PR run the full tier through ci.yml itself.
+#
+# This is its own workflow because GitHub cannot filter `labeled` by name. With
+# that event in ci.yml every label (Dependabot's, triage's, carrier's) ran CI
+# again on an unchanged commit, and skipping its jobs instead is not safe: a
+# skipped `pr-gate` counts as passed.
+#
+# Not for forks: their branch is not in this repository.
+name: Full CI
+
+on:
+  pull_request:
+    branches: ["main"]
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  start:
+    name: start full CI
+    if: github.event.label.name == 'full-ci' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatch ci.yml
+    steps:
+      - name: Run ci.yml on the PR's branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: gh workflow run ci.yml --ref "$BRANCH"

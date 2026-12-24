@@ -31,7 +31,9 @@ name: CI
 on:
   pull_request:
     branches: ["main"]
-    types: [opened, synchronize, reopened, labeled]
+    # Not `labeled`: only `full-ci` changes what runs, and full-ci.yml starts
+    # that run. Any other label would repeat CI on an unchanged commit.
+    types: [opened, synchronize, reopened]
   push:
     # Branches only: the release's own tag push must not start a run (it is
     # made with a deploy key, whose pushes do trigger workflows).

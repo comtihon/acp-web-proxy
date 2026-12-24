@@ -1,6 +1,7 @@
 # Dependabot version updates, weekly. Minor and patch updates are grouped into
-# one PR per ecosystem; each major update gets its own PR. Security updates
-# (enabled in the repo settings) come as their own PRs.
+# one PR per ecosystem; each major update gets its own PR, except for actions:
+# those come in one PR, majors included. Security updates (enabled in the repo
+# settings) come as their own PRs.
 #
 # What happens next (.github/workflows/dependabot-*.yml): patch/minor PRs are
 # merged once CI is green and then released; majors are labelled
@@ -56,6 +57,9 @@ updates:
       prefix: ci
       include: scope
     groups:
-      actions-minor-patch:
+      # Majors too. Separate PRs all edit the same workflow files, and after the
+      # first merge GitHub refuses the others: GITHUB_TOKEN may not merge a
+      # branch whose workflow files differ from the default branch's.
+      actions:
         applies-to: version-updates
-        update-types: [minor, patch]
+        patterns: ["*"]

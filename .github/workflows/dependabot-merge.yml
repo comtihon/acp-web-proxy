@@ -41,12 +41,17 @@
 # Triggers:
 #   workflow_run  CI finished green on a Dependabot (`dependabot/...`) or
 #                 carrier (`carrier/...`) branch: decide for that PR,
-#                 pinned to the head CI tested. Adding `carrier-approved` (with
-#                 carrier's App token, not GITHUB_TOKEN) starts a CI run
-#                 (`labeled`), so an approval is normally merged right after it.
+#                 pinned to the head CI tested.
+#   pull_request_target  carrier added `carrier-approved`: decide for that PR at
+#                 once. CI does not run again for a label, so the latest
+#                 finished CI run at the PR's head must have succeeded; if CI
+#                 is still running, its workflow_run decides. The workflow file
+#                 comes from main and no PR code is checked out. A refused merge
+#                 is a warning here, not a failure: a red check on the PR would
+#                 keep the hourly sweep from trying again.
 #   schedule      hourly sweep, also by hand (workflow_dispatch): catches lost
-#                 merge runs (cancelled, GitHub outage) and labels that arrived
-#                 without starting a CI run. It merges every qualifying PR that
+#                 merge runs (cancelled, GitHub outage) and labels whose
+#                 run was lost. It merges every qualifying PR that
 #                 is CLEAN (mergeable, required checks green) and whose latest
 #                 CI run at its head succeeded, pinned to that head, then
 #                 dispatches one release for all of them. Worst case: one hour.
@@ -56,6 +61,9 @@ on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
+  pull_request_target:
+    branches: ["main"]
+    types: [labeled]
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
@@ -72,7 +80,8 @@ jobs:
   merge:
     name: merge and release
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' && github.event.label.name == 'carrier-approved') || (
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       (startsWith(github.event.workflow_run.head_branch, 'dependabot/') ||
@@ -94,6 +103,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           # carrier's GitHub App: the only author of carrier's own PRs and the
           # only actor whose `carrier-approved` counts.
           CARRIER_APP: ai-agents-carrier[bot]
@@ -131,10 +141,11 @@ jobs:
             echo automerge
           }
 
-          # Conclusion of the latest finished CI pull_request run at commit $1
-          # (cancelled and skipped runs ignored), "none" if there is none.
+          # Conclusion of the latest finished CI run at commit $1, a `full-ci`
+          # run (workflow_dispatch) included (cancelled and skipped runs
+          # ignored), "none" if there is none.
           ci_at() {
-            gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$1&event=pull_request&per_page=100" \
+            gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$1&per_page=100" \
               --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")]
                     | sort_by(.created_at) | last | .conclusion // "none"'
           }
@@ -142,6 +153,8 @@ jobs:
           if [ "$EVENT" = workflow_run ]; then
             numbers=$(gh api "repos/$GH_REPO/pulls?state=open&base=$BASE&head=${GH_REPO%%/*}:$HEAD_BRANCH" --jq '.[].number')
             [ -n "$numbers" ] || summary "no open PR for $HEAD_BRANCH"
+          elif [ "$EVENT" = pull_request_target ]; then
+            numbers=$PR_NUMBER
           else
             numbers=$(for author in app/dependabot app/ai-agents-carrier; do
               gh pr list --base "$BASE" --state open --author "$author" --limit 100 --json number --jq '.[].number'
@@ -168,8 +181,12 @@ jobs:
               # Only the exact commit this CI run passed on.
               if [ "$head" != "$HEAD_SHA" ]; then summary "#$number moved on since CI ran ($HEAD_SHA -> $head): its next CI run decides"; continue; fi
             else
-              state=$(gh pr view "$number" --json mergeStateStatus --jq .mergeStateStatus)
-              if [ "$state" != CLEAN ]; then summary "#$number: $state, left open"; continue; fi
+              # Not for a label: this run's own check is pending on the PR, so
+              # GitHub never reports it CLEAN here.
+              if [ "$EVENT" != pull_request_target ]; then
+                state=$(gh pr view "$number" --json mergeStateStatus --jq .mergeStateStatus)
+                if [ "$state" != CLEAN ]; then summary "#$number: $state, left open"; continue; fi
+              fi
               ci=$(ci_at "$head")
               if [ "$ci" != success ]; then summary "#$number: latest CI at $head is $ci, left open"; continue; fi
             fi
@@ -182,6 +199,7 @@ jobs:
               summary "#$number: already merged by another run"
             else
               summary "#$number: merge refused, left open"
+              echo "::warning::#$number: merge refused, left open"
               # A sweep goes on with the other PRs; a single-PR run fails visibly.
               [ "$EVENT" != workflow_run ] || exit 1
             fi

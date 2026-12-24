@@ -408,6 +408,10 @@ npm run build     # also writes dist/build-info.json (version + git commit)
 npm run smoke     # end-to-end check of the built CLI (test/smoke.mjs)
 ```
 
+Build and typecheck use the native TypeScript 7 compiler installed as
+`@typescript/native`. Type-aware ESLint uses the TypeScript 6 compatibility
+package installed as `typescript` for its JavaScript compiler API.
+
 CI runs in tiers (`.github/workflows/ci.yml`): `pr-gate` on every PR and push
 (lint, typecheck, tests, actionlint, gitleaks, osv-scanner), `full-suite` on
 pushes to main, PRs labelled `full-ci`, dispatch and weekly (pack +

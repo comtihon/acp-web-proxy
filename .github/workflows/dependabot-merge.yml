@@ -156,18 +156,23 @@ jobs:
             done)
           fi
 
-          # Right after the label GitHub may still compute whether PR $1 can be
-          # merged, or a check may be running: wait up to two minutes.
+          # GitHub computes anew whether PR $1 can be merged after every push to
+          # $BASE, so also after each merge of a sweep, and says UNKNOWN until
+          # then. After an approval a check may be running, too. Wait up to two
+          # minutes for either.
           settle() {
             for _ in $(seq 12); do
-              case "$(gh pr view "$1" --json mergeStateStatus --jq .mergeStateStatus)" in CLEAN | DIRTY) return ;; esac
+              case "$EVENT $(gh pr view "$1" --json mergeStateStatus --jq .mergeStateStatus)" in
+                *" UNKNOWN") ;;
+                sweep* | *" CLEAN" | *" DIRTY") return ;;
+              esac
               sleep 10
             done
           }
 
           merged=0
           for number in $numbers; do
-            [ "$EVENT" != approval ] || settle "$number"
+            [ "$EVENT" = ci ] || settle "$number"
             pr=$(gh api "repos/$GH_REPO/pulls/$number")
             author=$(jq -r .user.login <<<"$pr")
             head=$(jq -r .head.sha <<<"$pr")

@@ -13,7 +13,7 @@ import { detectAgents, KNOWN_AGENTS } from "./agents.js";
 import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, normalizeUrl, selfRevoke } from "./enroll.js";
 import { Home, type Status } from "./home.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
-import { deviceKeyFile, runRunner } from "./runner.js";
+import { deviceKeyFile, RUNNER_AUTOCLEAN_DAYS, runRunner } from "./runner.js";
 import { supervise } from "./supervisor.js";
 import { BUILD } from "./buildinfo.js";
 import { pruneVersions, readVersions, updateSettings, writeVersions } from "./update.js";
@@ -217,7 +217,16 @@ function existingSentry(home: Home): Record<string, unknown> | undefined {
   }
 }
 
-function writeRunnerConfig(
+/** `workspace_autoclean_days` of the existing config.yaml: the owner's choice, above all -1, survives a reinstall. */
+function existingAutoclean(home: Home): unknown {
+  try {
+    return ((parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>).workspace_autoclean_days ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeRunnerConfig(
   home: Home,
   carrierUrl: string,
   agents: Record<string, { command: string[] }>,
@@ -226,6 +235,7 @@ function writeRunnerConfig(
   sentry?: Record<string, unknown>,
 ): void {
   const names = Object.keys(agents);
+  const autoclean = existingAutoclean(home);
   const cfg = {
     // Signs carrier broker requests; created (0600) on first use.
     ...(deviceKey ? { broker: { device_key_file: deviceKey } } : {}),
@@ -236,6 +246,7 @@ function writeRunnerConfig(
     policy: { allow_launch_env: false, allow_stdio_mcp: false },
     // Each carrier run gets a directory here (unless its agent names another cwd).
     workspace_root: join(homedir(), "carrier-workspaces"),
+    ...(autoclean === undefined ? {} : { workspace_autoclean_days: autoclean }),
     // Whether carrier may ask this machine to update acp-web-proxy, and from where.
     // Carrier cannot change this section.
     ...(updates ? { updates } : {}),
@@ -244,7 +255,15 @@ function writeRunnerConfig(
     agents,
   };
   home.ensure();
-  writeFileSync(home.configFile, "# acp-web-proxy runner — written by `acp-web-proxy install`; edit and restart to change.\n" + stringifyYaml(cfg));
+  writeFileSync(
+    home.configFile,
+    "# acp-web-proxy runner — written by `acp-web-proxy install`; edit and restart to change.\n" +
+      stringifyYaml(cfg) +
+      (autoclean === undefined
+        ? `# Directories of finished runs in workspace_root are deleted, others ${RUNNER_AUTOCLEAN_DAYS} days after their last use.\n` +
+          `# To keep everything: -1. Another number of days works too.\n# workspace_autoclean_days: ${RUNNER_AUTOCLEAN_DAYS}\n`
+        : ""),
+  );
 }
 
 function describe(st: Status | null): string {

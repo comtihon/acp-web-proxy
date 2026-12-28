@@ -342,13 +342,28 @@ the added/modified/deleted paths. On relaunch, a non-empty directory is kept
 unless the archive's version moved since this runner last synced it (the record
 in `<workspace_root>/.carrier-sync/`) — then it is `replaced` by the archive.
 
-Run directories are kept by default. To bound the disk they take, set
-`workspace_autoclean_days` in `config.yaml` and restart the runner: `7`
-deletes a run's directory a week after its last session ended (swept at
-startup and hourly), `0` as soon as a session ends, `-1` (default) never. With
-it enabled, carrier also asks the runner to delete a run's directory when the
-run finishes (`_proxy/remove_workspace`). A directory an agent is working in
-is never deleted. See the README, *Workspace clean-up*.
+The runner frees the disk again:
+
+| Run | Its directory is deleted |
+|---|---|
+| completed, cancelled, rejected or deleted | at once, when carrier asks for it (`_proxy/remove_workspace`) |
+| failed | 7 days after its last use, so it can be retried until then |
+| ended while the machine was offline | 7 days after its last use |
+| running, or waiting for a person, an agent or a quota | never; carrier tells the runner which ones these are (`_proxy/keep_workspaces`) |
+
+Directories from before the clean-up existed are watched for 7 days first. A
+directory whose name has no UUID in it, such as a checkout of yours, stays. So
+does everything as long as carrier does not send its list of unfinished runs.
+
+`workspace_autoclean_days` in `config.yaml` changes this: `-1` keeps everything
+and refuses carrier's requests, another number sets the days, `0` deletes as soon
+as a session ends (not for carrier: a run opens several). A number you set also
+applies to directories with other names and without carrier's list. Run
+`acp-web-proxy install <url>` again, or restart the service, to apply it. See the
+README, *Workspace clean-up*.
+
+What a killed proxy left in `<home>/state` (launch settings and temporary files of
+its connections) is removed a day later, at the next start.
 
 ## Usage limits
 

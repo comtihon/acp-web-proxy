@@ -27,6 +27,18 @@
  *        Directories with no marker (created before this feature) get one on
  *        the first sweep; the N-day clock starts from then.
  *
+ * Runs that wait: a run can wait for a person or a quota longer than N days
+ * with no connection open, which the proxy cannot see. Carrier therefore sends
+ * the directories its unfinished runs need (`_proxy/keep_workspaces`), on
+ * connect and every hour. Those are never swept and their clock starts anew.
+ *
+ * The runner's own default (`byDefault`, nothing set in config.yaml) is more
+ * careful than a value the owner chose. Its sweep deletes a directory only when
+ *   - its name contains a UUID, as a run id does: a checkout somebody put into
+ *     workspace_root stays; and
+ *   - carrier sent its list within KEEP_LIST_MAX_AGE_MS: with a carrier that
+ *     does not send one, or while the machine is offline, nothing ages out.
+ *
  * Per-session temp dir: each session dir has a sibling
  * `<workspace_root>/.tmp-<name>/` (mode 0700) for the agent's TMPDIR.
  * It is removed when the session ends regardless of workspace_autoclean_days,
@@ -62,6 +74,12 @@ export const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
  * this in user-facing terms.
  */
 export const STARTUP_GRACE_MS = 60 * 60 * 1000; // 1 hour
+
+/** With the runner's default, a sweep deletes only this soon after carrier's last list. */
+export const KEEP_LIST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** A name with a UUID in it (dashes optional), as carrier's run ids have. */
+const RUN_DIR = /(?:^|[^0-9a-f])[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}(?:$|[^0-9a-f])/i;
 
 /**
  * Dot-prefixed directory inside `workspace_root` where activity markers are
@@ -110,6 +128,10 @@ export class WorkspaceJanitor {
    */
   private readonly removals = new Map<string, Promise<RemoveResult>>();
   readonly root: string;
+  /** Directory names carrier's unfinished runs need, from its last list. */
+  private kept = new Set<string>();
+  /** When that list came; null before the first one. */
+  private keptAt: number | null = null;
 
   constructor(
     root: string,
@@ -121,6 +143,8 @@ export class WorkspaceJanitor {
     private now: () => number = Date.now,
     /** Injectable rm function; override in tests to inject slow or observing rm. */
     private removeFn: RmFn = rm,
+    /** `days` is the runner's default, not the owner's choice: see above. */
+    private byDefault = false,
   ) {
     this.root = resolve(root);
   }
@@ -132,6 +156,13 @@ export class WorkspaceJanitor {
   /** Sweep now and then every hour (with -1 only orphaned `.tmp-*` dirs are swept). */
   start(): void {
     if (this.timer) return;
+    if (this.byDefault) {
+      this.log.info(
+        `workspace clean-up is on by default: directories of runs that ended are deleted, at the latest ${this.days} days after their last use; ` +
+          "set workspace_autoclean_days in config.yaml to change this (-1 keeps everything)",
+        { root: this.root, days: this.days },
+      );
+    }
     void this.sweep().catch((err) => this.log.warn("workspace sweep failed", { root: this.root, err: String(err) }));
     this.timer = setInterval(() => {
       void this.sweep().catch((err) => this.log.warn("workspace sweep failed", { root: this.root, err: String(err) }));
@@ -186,6 +217,25 @@ export class WorkspaceJanitor {
   }
 
   /**
+   * Carrier's list of directories its unfinished runs need, replacing the one
+   * before. Paths outside `workspace_root` are ignored. Returns how many lie in it.
+   */
+  async keep(dirs: string[]): Promise<number> {
+    const names = new Set(dirs.map((dir) => sessionDirName(this.root, dir)).filter((name) => name !== null));
+    this.kept = names;
+    this.keptAt = this.now();
+    if (this.enabled) for (const name of names) await this.touchMarker(name);
+    return names.size;
+  }
+
+  /** Whether a sweep may delete `name` once its time is up. */
+  private mayAgeOut(name: string): boolean {
+    if (this.kept.has(name)) return false;
+    if (!this.byDefault) return true;
+    return RUN_DIR.test(name) && this.keptAt !== null && this.now() - this.keptAt <= KEEP_LIST_MAX_AGE_MS;
+  }
+
+  /**
    * Wait for any in-flight removal of `name` to settle before the caller
    * creates or accesses the directory.  Connections call this after
    * sessionDirs.add(name) so the liveness check in doRemove() always sees
@@ -221,8 +271,8 @@ export class WorkspaceJanitor {
       if (!e.isDirectory() || e.name.startsWith(".")) continue;
       const name = this.caseFold(e.name);
 
-      if (live.has(name)) {
-        // Refresh the activity marker so live directories never age out.
+      if (live.has(name) || this.kept.has(name)) {
+        // Refresh the activity marker so directories in use never age out.
         await this.touchMarker(name);
         continue;
       }
@@ -240,7 +290,7 @@ export class WorkspaceJanitor {
           continue; // first-seen: give it one grace period
         }
         if (this.now() - markerMtime <= STARTUP_GRACE_MS) continue;
-        await this.removeName(name, "no session");
+        await this.sweepName(name, "no session");
         continue;
       }
 
@@ -257,7 +307,7 @@ export class WorkspaceJanitor {
 
       if (this.now() - markerMtime <= maxAge) continue;
 
-      await this.removeName(name, `older than ${this.days} days`);
+      await this.sweepName(name, `not used for ${this.days} days`);
     }
 
     // Clean up orphan .tmp-<name> sibling dirs (per-session TMPDIR) whose
@@ -323,6 +373,7 @@ export class WorkspaceJanitor {
     // The machine's owner opts in with workspace_autoclean_days; -1 keeps everything.
     if (!this.enabled) return { removed: false, reason: "disabled" };
     if (this.live().has(name)) return { removed: false, reason: "in use" };
+    this.kept.delete(name); // carrier says the run is over
 
     let st;
     try {
@@ -418,6 +469,13 @@ export class WorkspaceJanitor {
    */
   private removeName(name: string, reason: string): Promise<RemoveResult> {
     return this.serialise(name, () => this.doRemove(name, reason));
+  }
+
+  /** removeName for a sweep: asks again under the lock whether the directory may go. */
+  private sweepName(name: string, reason: string): Promise<RemoveResult> {
+    return this.serialise(name, () =>
+      this.mayAgeOut(name) ? this.doRemove(name, reason) : Promise.resolve<RemoveResult>({ removed: false, reason: "in use" }),
+    );
   }
 
   private async doRemove(name: string, reason: string): Promise<RemoveResult> {

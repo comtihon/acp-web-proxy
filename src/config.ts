@@ -99,6 +99,12 @@ export interface ProxyConfig {
    */
   workspace_autoclean_days: number;
   /**
+   * `workspace_autoclean_days` is the runner's default, not the owner's choice
+   * (runner.ts): the sweep then deletes only what is surely a run's directory
+   * that carrier no longer needs (see ./janitor.ts).
+   */
+  workspace_autoclean_default?: boolean;
+  /**
    * Agent identity for carrier's credential broker (see ./broker.ts): broker
    * URLs in session/new go through a loopback forwarder that adds the pod's
    * ServiceAccount token or a request proof signed with the device key.

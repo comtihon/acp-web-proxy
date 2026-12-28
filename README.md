@@ -195,7 +195,7 @@ hook's `env`.
 ### Workspace clean-up
 
 ```yaml
-workspace_autoclean_days: 7   # -1 never (default), 0 when the session ends, N days after it ended
+workspace_autoclean_days: 7   # -1 never (default; installed runners: 7), 0 when the session ends, N days after it ended
 ```
 
 Session directories are the direct children of `workspace_root` (carrier runs
@@ -223,6 +223,26 @@ below it) or as `config.workspace.dir`; a live directory is never deleted.
   this feature was enabled) get one on the first sweep; the N-day clock starts
   from then, so no directory is deleted before the proxy has observed it for at
   least `N` days.
+
+**Installed runners** (`acp-web-proxy install`) clean up without this setting:
+the default there is 7 days, announced in the log at every start. Listen mode
+and a `dial:` config of your own keep the default `-1`. As nobody chose it, the
+runner's default deletes less than a `7` in `config.yaml`:
+
+- only directories with a UUID in their name, as carrier's run ids have, so a
+  checkout you put into `workspace_root` stays;
+- only while carrier sends the directories its unfinished runs need (next
+  paragraph), at least once in the last 24 hours. With a carrier that does not,
+  or while the machine is offline, nothing ages out.
+
+An explicit value always wins, `-1` included, and `install` keeps it.
+
+**Runs that wait** (for a person, a quota) may have no connection for longer than
+`N` days, which the proxy cannot see. Carrier sends the directories such runs
+need with `_proxy/keep_workspaces {dirs}`, on connect and every hour. The sweep
+spares them with any `N`, and their `N` days start again with every list. With
+an explicit `N` and a carrier that does not send the list, a run that waits
+longer than `N` days loses its directory.
 
 Names starting with `.` are reserved for the proxy and rejected as workspace
 dirs (`.carrier-sync`, `.acp-janitor`, `.tmp-*`). The sweep never ages out a
@@ -289,6 +309,9 @@ connection still uses (liveness is the only guard). This method trusts the
 authenticated dial client (carrier) and removes the directory immediately,
 also right after a run ended and its activity marker was just touched; marker
 age is only checked by the sweep.
+`_proxy/keep_workspaces {dirs}` names every directory on the machine that an
+unfinished run needs (`{kept: n}`, those inside `workspace_root`); it replaces
+the list before, and the sweep spares them.
 The control socket reconnects with
 exponential backoff (`reconnect_s` … `reconnect_max_s`, with jitter) and stops
 for good when the client refuses the token (HTTP 401/403, close 4401/4403).

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, symlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
@@ -12,7 +12,8 @@ import { resolveSpawn } from "../src/spawnCommand.js";
 import { connectUrl, createEnrollment, discoverCarrier, normalizeUrl, pollEnrollment } from "../src/enroll.js";
 import { Home } from "../src/home.js";
 import { launchdPlist, systemdUnit, windowsLauncher } from "../src/service.js";
-import { parseArgs, runnerKeyInfo } from "../src/cli.js";
+import { parseArgs, runnerKeyInfo, writeRunnerConfig } from "../src/cli.js";
+import { loadRunnerConfig, removeLeftState } from "../src/runner.js";
 import { DeviceKey, jwkThumbprint } from "../src/broker.js";
 import { silentLogger } from "../src/log.js";
 
@@ -361,4 +362,51 @@ describe("acp-web-proxy run", () => {
     expect(existsSync(join(dir, "connected.marker"))).toBe(true);
     expect(JSON.parse(readFileSync(join(dir, "runner.pid"), "utf8")).pid).toBe(child.pid);
   }, 30000);
+});
+
+describe("clean-up of an installed runner", () => {
+  it("removes state a killed runner left, and nothing recent, foreign or behind a link", () => {
+    const dir = mkdtempSync(join(tmpdir(), "acpwp-state-"));
+    const target = mkdtempSync(join(tmpdir(), "acpwp-target-"));
+    writeFileSync(join(target, "launch.json"), "{}");
+    for (const name of ["left", "recent", "foreign"]) mkdirSync(join(dir, name));
+    for (const name of ["left", "recent"]) writeFileSync(join(dir, name, "launch.json"), "{}");
+    symlinkSync(target, join(dir, "link"));
+    const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    for (const d of [join(dir, "left"), join(dir, "foreign"), target]) utimesSync(d, old, old);
+    removeLeftState(dir, silentLogger);
+    expect(readdirSync(dir).sort()).toEqual(["foreign", "link", "recent"]);
+    expect(existsSync(join(target, "launch.json"))).toBe(true);
+    removeLeftState(join(dir, "missing"), silentLogger);
+  });
+
+  const AGENTS = { fake: { command: ["fake"] } };
+  const load = (home: Home) => loadRunnerConfig(home, "r1", "t", "http://c.example");
+  const newHome = () => new Home(mkdtempSync(join(tmpdir(), "acpwp-home-")));
+
+  it("deletes after 7 days unless config.yaml says otherwise", () => {
+    const home = newHome();
+    for (const [line, days, byDefault] of [["", 7, true], ["workspace_autoclean_days:", 7, true], ["workspace_autoclean_days: -1", -1, undefined], ["workspace_autoclean_days: 30", 30, undefined]] as const) {
+      writeFileSync(home.configFile, `carrier: {url: "http://c.example"}\nworkspace_root: /w\nagents: {fake: {command: [fake]}}\n${line}\n`);
+      const c = load(home);
+      expect([c.workspace_autoclean_days, c.workspace_autoclean_default], line).toEqual([days, byDefault]);
+    }
+  });
+
+  it("keeps everything without a workspace_root, and in a dial config that is not an installed runner's", () => {
+    const home = newHome();
+    writeFileSync(home.configFile, "agents: {fake: {command: [fake]}}\n");
+    expect(load(home).workspace_autoclean_days).toBe(-1);
+    expect(cfg({ workspace_root: "/w", dial: { url: "ws://c.example", runner_id: "r1" } }).workspace_autoclean_days).toBe(-1);
+  });
+
+  it("install names the default in config.yaml, and a later install keeps the owner's -1", () => {
+    const home = newHome();
+    writeRunnerConfig(home, "http://c.example", AGENTS);
+    expect(readFileSync(home.configFile, "utf8")).toContain("# workspace_autoclean_days: 7");
+    expect(load(home).workspace_autoclean_default).toBe(true);
+    writeFileSync(home.configFile, readFileSync(home.configFile, "utf8").replace("# workspace_autoclean_days: 7", "workspace_autoclean_days: -1"));
+    writeRunnerConfig(home, "http://c.example", AGENTS);
+    expect(load(home).workspace_autoclean_days).toBe(-1);
+  });
 });

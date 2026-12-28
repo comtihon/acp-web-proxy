@@ -561,38 +561,39 @@ describe("workspace clean-up when a session ends", () => {
   });
 });
 
-describe("_proxy/remove_workspace (dial mode)", () => {
-  async function carrier(root: string, days: number) {
-    const wss = new WebSocketServer({ port: 0 });
-    handles.push({ close: () => new Promise<void>((r) => { for (const c of wss.clients) c.terminate(); wss.close(() => r()); }) });
-    const port = (wss.address() as { port: number }).port;
-    const replies: Array<{ id: number; result?: unknown; error?: { message: string } }> = [];
-    const control = new Promise<WebSocket>((ready) => {
-      wss.on("connection", (ws) => {
-        ws.on("message", (d: Buffer) => {
-          const msg = JSON.parse(d.toString("utf8")) as { id?: number | string; method?: string; result?: unknown; error?: { message: string } };
-          if (msg.method === "_proxy/register") ready(ws);
-          else if (typeof msg.id === "number") replies.push(msg as (typeof replies)[number]);
-        });
+/** A proxy that dialled the test; sends it one request. */
+async function dialled(root: string, days: number) {
+  const wss = new WebSocketServer({ port: 0 });
+  handles.push({ close: () => new Promise<void>((r) => { for (const c of wss.clients) c.terminate(); wss.close(() => r()); }) });
+  const port = (wss.address() as { port: number }).port;
+  const replies: Array<{ id: number; result?: unknown; error?: { message: string } }> = [];
+  const control = new Promise<WebSocket>((ready) => {
+    wss.on("connection", (ws) => {
+      ws.on("message", (d: Buffer) => {
+        const msg = JSON.parse(d.toString("utf8")) as { id?: number | string; method?: string; result?: unknown; error?: { message: string } };
+        if (msg.method === "_proxy/register") ready(ws);
+        else if (typeof msg.id === "number") replies.push(msg as (typeof replies)[number]);
       });
     });
-    const c = cfg({
-      listen: null, tokens: [], workspace_root: root, workspace_autoclean_days: days,
-      dial: { url: `ws://127.0.0.1:${port}/runners/connect`, token: "dial-token", runner_id: "laptop" },
-    });
-    handles.push(startDial(c, silentLogger));
-    const ws = await control;
-    return async (id: number, params: unknown) => {
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id, method: "_proxy/remove_workspace", params }));
-      await until(() => replies.some((r) => r.id === id));
-      return replies.find((r) => r.id === id)!;
-    };
-  }
+  });
+  const c = cfg({
+    listen: null, tokens: [], workspace_root: root, workspace_autoclean_days: days,
+    dial: { url: `ws://127.0.0.1:${port}/runners/connect`, token: "dial-token", runner_id: "laptop" },
+  });
+  handles.push(startDial(c, silentLogger));
+  const ws = await control;
+  return async (id: number, params: unknown, method = "_proxy/remove_workspace") => {
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    await until(() => replies.some((r) => r.id === id));
+    return replies.find((r) => r.id === id)!;
+  };
+}
 
+describe("_proxy/remove_workspace (dial mode)", () => {
   it("removes a finished run's directory and refuses a path outside the workspace", async () => {
     const root = newRoot();
     const dir = sessionDirWithMarker(root, "run-1", 1);
-    const request = await carrier(root, 7);
+    const request = await dialled(root, 7);
     expect((await request(1, { dir })).result).toEqual({ removed: true });
     expect(existsSync(dir)).toBe(false);
     const outside = await request(2, { dir: join(root, "..") });
@@ -603,7 +604,7 @@ describe("_proxy/remove_workspace (dial mode)", () => {
   it("keeps everything when the machine did not enable clean-up", async () => {
     const root = newRoot();
     const dir = sessionDir(root, "run-1");
-    const request = await carrier(root, -1);
+    const request = await dialled(root, -1);
     expect((await request(1, { dir })).result).toEqual({ removed: false, reason: "disabled" });
     expect(existsSync(dir)).toBe(true);
   });
@@ -891,5 +892,183 @@ describe("workspace path hardening (review round 8)", () => {
     expect(await closeWithDeadline([() => new Promise<void>(() => {}), () => Promise.resolve()], 150)).toBe(false);
     expect(Date.now() - t0).toBeLessThan(2000);
     expect(await closeWithDeadline([() => Promise.resolve()], 1000)).toBe(true);
+  });
+});
+
+describe("the runner's default clean-up", () => {
+  const RUN = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const OTHER = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const HOUR_MS = DAY_MS / 24;
+
+  /** A janitor with the runner's default and a clock the test moves. */
+  function byDefault(root: string, live: string[] = [], days = 7, isDefault = true) {
+    const clock = { now: Date.now() };
+    const j = new WorkspaceJanitor(root, days, () => new Set(live), silentLogger, () => clock.now, undefined, isDefault);
+    handles.push({ close: () => j.close() });
+    return { j, clock };
+  }
+
+  it("deletes a run's directory 7 days after its last use, with a fresh list from carrier", async () => {
+    const root = newRoot();
+    const old = sessionDirWithMarker(root, RUN, 8);
+    const app = sessionDirWithMarker(root, `app-${OTHER.replaceAll("-", "")}`, 8);
+    const recent = sessionDirWithMarker(root, OTHER, 6);
+    const { j } = byDefault(root);
+    expect(await j.keep([])).toBe(0);
+    await j.sweep();
+    expect([old, app, recent].map((d) => existsSync(d))).toEqual([false, false, true]);
+  });
+
+  it("ages nothing out before carrier sent a list, nor a day after the last one", async () => {
+    const root = newRoot();
+    const dir = sessionDirWithMarker(root, RUN, 30);
+    const { j, clock } = byDefault(root);
+    await j.sweep();
+    expect(existsSync(dir)).toBe(true); // an older carrier: it never tells
+    await j.keep([]);
+    clock.now += 25 * HOUR_MS; // offline since
+    await j.sweep();
+    expect(existsSync(dir)).toBe(true);
+    await j.keep([]);
+    await j.sweep();
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("watches a directory without a marker for 7 days before it goes, however old it is", async () => {
+    const root = newRoot();
+    const dir = sessionDir(root, RUN, 300);
+    const { j, clock } = byDefault(root);
+    await j.keep([]);
+    await j.sweep();
+    for (const [day, there] of [[6.9, true], [7.1, false]] as const) {
+      clock.now = Date.now() + day * DAY_MS;
+      await j.keep([]);
+      await j.sweep();
+      expect(existsSync(dir), `day ${day}`).toBe(there);
+    }
+  });
+
+  it("keeps the directory of a run that waits for weeks, and its files when the run comes back", async () => {
+    const root = newRoot();
+    const dir = sessionDirWithMarker(root, RUN, 0);
+    const { j, clock } = byDefault(root);
+    const start = clock.now;
+    for (let day = 0; day <= 30; day++) {
+      clock.now = start + day * DAY_MS;
+      expect(await j.keep([dir])).toBe(1);
+      await j.sweep();
+    }
+    expect(readFileSync(join(dir, "work.txt"), "utf8")).toBe("x");
+    // It ended on day 30 and failed: from then it has 7 days for a retry.
+    for (const [day, there] of [[36.9, true], [37.1, false]] as const) {
+      clock.now = start + day * DAY_MS;
+      await j.keep([]);
+      await j.sweep();
+      expect(existsSync(dir), `day ${day}`).toBe(there);
+    }
+  });
+
+  it("keeps a directory on the list even when its marker could not be renewed", async () => {
+    const root = newRoot();
+    const dir = sessionDirWithMarker(root, RUN, 0);
+    const { j, clock } = byDefault(root);
+    await j.keep([dir]);
+    clock.now += 0.9 * DAY_MS;
+    sessionDirWithMarker(root, RUN, 100);
+    await j.sweep();
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it("starts the clock anew when the list comes back after the machine was off for longer than the limit", async () => {
+    const root = newRoot();
+    const dir = sessionDirWithMarker(root, RUN, 20);
+    const { j } = byDefault(root);
+    await j.sweep(); // at start, before it is connected
+    await j.keep([dir]);
+    await j.sweep();
+    expect(existsSync(dir)).toBe(true);
+    expect(Date.now() - statSync(join(root, MARKER_DIR, RUN)).mtimeMs).toBeLessThan(HOUR_MS);
+  });
+
+  it("leaves a directory that is not named like a run, unlike a number of days the owner set", async () => {
+    for (const [isDefault, there] of [[true, true], [false, false]] as const) {
+      const root = newRoot();
+      const names = ["my-checkout", "a".repeat(40), "0f8fad5b-d9cb-469f"];
+      const dirs = names.map((name) => sessionDirWithMarker(root, name, 100));
+      const { j } = byDefault(root, [], 7, isDefault);
+      await j.keep([]);
+      await j.sweep();
+      expect(dirs.map((d) => existsSync(d))).toEqual(names.map(() => there));
+    }
+  });
+
+  it("follows no symlink named like a run and deletes nothing outside the root", async () => {
+    const root = newRoot();
+    const outside = sessionDir(newRoot(), "precious", 100);
+    symlinkSync(outside, join(root, RUN));
+    const run = sessionDirWithMarker(root, OTHER, 8);
+    symlinkSync(outside, join(run, "link"));
+    mkdirSync(join(root, MARKER_DIR), { recursive: true });
+    const { j, clock } = byDefault(root);
+    await j.keep([]);
+    await j.sweep();
+    clock.now += 30 * DAY_MS;
+    await j.keep([]);
+    await j.sweep();
+    expect(existsSync(run)).toBe(false); // the run's directory went, the target of its link did not
+    expect(lstatSync(join(root, RUN)).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(outside, "work.txt"), "utf8")).toBe("x");
+  });
+
+  it("never deletes a directory in use, or one that is put on the list while the sweep runs", async () => {
+    const root = newRoot();
+    const live = sessionDirWithMarker(root, RUN, 100);
+    const late = sessionDirWithMarker(root, OTHER, 100);
+    const { j } = byDefault(root, [RUN]);
+    await j.keep([]);
+    const sweep = j.sweep();
+    await j.keep([late]);
+    await sweep;
+    expect([existsSync(live), existsSync(late)]).toEqual([true, true]);
+  });
+
+  it("removes a directory on the list when carrier says its run is over", async () => {
+    const root = newRoot();
+    const dir = sessionDirWithMarker(root, RUN, 0);
+    const { j } = byDefault(root);
+    await j.keep([dir]);
+    expect(await j.remove(dir)).toEqual({ removed: true });
+  });
+
+  it("spares a run on the list also with the owner's own number of days, and with 0", async () => {
+    for (const days of [7, 0]) {
+      const root = newRoot();
+      const [waiting, ended] = [RUN, OTHER].map((name) => sessionDirWithMarker(root, name, 100));
+      const { j } = byDefault(root, [], days, false);
+      await j.keep([waiting]);
+      await j.sweep();
+      expect([existsSync(waiting), existsSync(ended)]).toEqual([true, false]);
+    }
+  });
+
+  it("protects the run's directory when the list names one below it, and ignores paths outside the root", async () => {
+    const root = newRoot();
+    const dir = sessionDirWithMarker(root, RUN, 100);
+    const { j } = byDefault(root);
+    expect(await j.keep([join(dir, "sub"), "/etc", join(root, ".."), root, "relative", join(root, MARKER_DIR)])).toBe(1);
+    await j.sweep();
+    expect(existsSync(dir)).toBe(true);
+    expect(readdirSync(join(root, MARKER_DIR))).toEqual([RUN]);
+  });
+});
+
+describe("_proxy/keep_workspaces (dial mode)", () => {
+  it("takes a list of directories and refuses one it cannot read", async () => {
+    const root = newRoot();
+    const request = await dialled(root, 7);
+    expect((await request(1, { dirs: [join(root, "run-1"), "/elsewhere"] }, "_proxy/keep_workspaces")).result).toEqual({ kept: 1 });
+    for (const [id, params] of [[2, {}], [3, { dirs: "x" }], [4, { dirs: [join(root, "a"), 5] }]] as const) {
+      expect((await request(id, params, "_proxy/keep_workspaces")).error?.message).toMatch(/dirs must be an array of strings/);
+    }
   });
 });

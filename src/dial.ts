@@ -11,6 +11,9 @@
  *     client → proxy  _proxy/remove_workspace {dir}  → {removed: true} | {removed: false, reason}
  *                     (a session directory directly in workspace_root, when its run
  *                     ended; only with workspace_autoclean_days >= 0, never a live one)
+ *     client → proxy  _proxy/keep_workspaces {dirs}  → {kept}
+ *                     (every directory on this machine that an unfinished run needs,
+ *                     also one that waits; on connect and hourly. Clean-up spares them)
  *     client → proxy  _proxy/update {ref, sha}                        → {accepted, state, reason?}
  *     proxy → client  _proxy/update_status {state, ref?, sha?, error?}  (notification)
  *     proxy → client  _proxy/agent_auth {agents}                        (notification)
@@ -233,6 +236,12 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
         if (!registry.janitor) return fail("_proxy/remove_workspace: no workspace_root on this machine");
         if (typeof dir !== "string") return fail("_proxy/remove_workspace: dir must be a string");
         void registry.janitor.remove(dir).then(reply, (err: Error) => fail(`_proxy/remove_workspace: ${err.message}`));
+      } else if (msg.method === "_proxy/keep_workspaces") {
+        const dirs = msg.params?.dirs;
+        if (!registry.janitor) return fail("_proxy/keep_workspaces: no workspace_root on this machine");
+        // A list that is only partly understood must not count as one.
+        if (!Array.isArray(dirs) || !dirs.every((d) => typeof d === "string")) return fail("_proxy/keep_workspaces: dirs must be an array of strings");
+        void registry.janitor.keep(dirs).then((kept) => reply({ kept }), (err: Error) => fail(`_proxy/keep_workspaces: ${err.message}`));
       } else if (msg.method === "_proxy/ping") {
         reply({ connections: registry.connections.size });
       } else if (msg.method === "_proxy/update" && opts.onUpdate) {

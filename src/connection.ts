@@ -88,6 +88,8 @@ export class Connection {
   /** The workspace as last synced with the archive; a turn's changes are counted against it. */
   private baseline: Manifest = {};
   onClose: (() => void) | null = null;
+  /** The agent answered a request that needs a login: a finished turn (true) or "Authentication required" (false). */
+  onLogin: ((agent: string, signedIn: boolean) => void) | null = null;
   /** Session directories (direct children of `workspace_root`) this connection works in. */
   private sessionDirs = new Set<string>();
   /** The launch in flight, if any; shutdown() waits for it so no agent is spawned after the kill. */
@@ -565,6 +567,7 @@ export class Connection {
     if (isResponse) {
       const method = this.pending.get(idKey(msg!.id));
       this.pending.delete(idKey(msg!.id));
+      this.noteLogin(method, msg!);
       const hook = this.agentName ? this.cfg.agents[this.agentName]?.hooks?.after_prompt : undefined;
       const ws = this.workspace?.upload_url ? this.workspace : null;
       if (method === "session/prompt" && (hook || ws)) {
@@ -584,6 +587,16 @@ export class Connection {
       }
     }
     this.emit(frame);
+  }
+
+  /** Tell `onLogin` what a response says about the agent's login, if anything. */
+  private noteLogin(method: string | undefined, msg: JsonRpc): void {
+    if (!method || !this.agentName) return;
+    if (isAuthRequired(msg.error)) this.onLogin?.(this.agentName, false);
+    else if (method === "session/prompt" && msg.result) {
+      // A cancelled turn may have ended before the provider was asked.
+      if ((msg.result as { stopReason?: unknown }).stopReason !== "cancelled") this.onLogin?.(this.agentName, true);
+    }
   }
 
   /** Upload the workspace; the `_proxy/workspace` notification that reports it. */
@@ -690,6 +703,15 @@ function changeList(diff: { added: string[]; modified: string[]; deleted: string
     deleted_count: diff.deleted.length,
     ...(truncated ? { truncated: true } : {}),
   };
+}
+
+/** Whether an agent's JSON-RPC error says that it is not signed in. */
+export function isAuthRequired(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { code, message, data } = error as { code?: unknown; message?: unknown; data?: unknown };
+  if (code === -32000 && typeof message === "string" && /^authentication required/i.test(message)) return true;
+  // claude-agent-acp, when the provider refused the login during a turn.
+  return typeof data === "object" && data !== null && (data as { errorKind?: unknown }).errorKind === "authentication_failed";
 }
 
 const PROXY_SENTRY_ENV = new Set(["SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE", "SENTRY_TRACES_SAMPLE_RATE"]);

@@ -143,12 +143,13 @@ JSON-RPC 2.0, one frame per text message.
 
 | Direction | Method | Params | Result |
 |---|---|---|---|
-| runner → carrier | `_proxy/register` | `{runner_id, agents, default_agent, labels, version, commit, hostname, os, arch, tz, workspace?, updates: {mode, source, supervised}}` | `{runner_id, name}` |
+| runner → carrier | `_proxy/register` | `{runner_id, agents, default_agent, labels, version, commit, hostname, os, arch, tz, workspace?, updates: {mode, source, supervised}, agent_auth}` | `{runner_id, name}` |
 | carrier → runner | `_proxy/open` | `{connection_id, last_seq, resume}` | `{connection_id}` |
 | carrier → runner | `_proxy/close` | `{connection_id}` | `{}` |
 | carrier → runner | `_proxy/ping` | – | `{connections}` |
 | carrier → runner | `_proxy/update` | `{ref, sha}` | `{accepted, state, reason?}` (see [Updates](#updates)) |
 | runner → carrier | `_proxy/update_status` (notification) | `{state, ref?, sha?, error?}` | – |
+| runner → carrier | `_proxy/agent_auth` (notification) | `{agents}` (see [Agent logins](#agent-logins)) | – |
 
 - `_proxy/open` makes the runner dial `<connect url>/connections/<connection_id>`,
   a data socket that behaves exactly like a listen-mode `/acp` socket
@@ -160,6 +161,43 @@ JSON-RPC 2.0, one frame per text message.
 - Carrier keeps one control socket per runner; a new one replaces the old
   (closed with 4000). Live sockets are held in memory, so carrier must run as a
   single replica (or route a runner's sockets to one replica).
+
+## Agent logins
+
+A connected runner can still have an agent nobody signed in to. The runner
+finds that out without a model call and tells carrier, as `agent_auth` in
+`_proxy/register` and as `agents` in `_proxy/agent_auth`. Both have every
+offered agent:
+
+```json
+{"claude": {"signed_in": "no", "checked_at": "2026-12-28T15:00:00.000Z"},
+ "gemini": {"signed_in": "unknown", "checked_at": null}}
+```
+
+`signed_in` is `yes`, `no` or `unknown`. Nothing else is sent: the CLIs also
+print the account, which is not sent, logged or stored. A carrier that does not
+know the field or the notification ignores it.
+
+- **Check.** Claude: `claude auth status` (Claude Code 2.1.318 or newer; older
+  versions could lose the login during this command, or take it for a prompt).
+  Codex: `codex login status`. It runs as the runner's user with the agent's
+  `env` and `cwd` from `config.yaml`, so with its `CLAUDE_CONFIG_DIR` or
+  `CODEX_HOME`: when connecting and every 10 minutes. An answer that takes
+  longer than 10 seconds counts as `unknown`; sessions never wait for it.
+- **`unknown`**: other agents, a CLI that is missing or too old, an agent with a
+  `prepare` hook (its environment is decided per launch), and Codex without a
+  stored login but with an API key in its environment or its own
+  `model_provider` or `profile`.
+- **Real answers win.** The check sees the stored login only; one that was
+  revoked on the server still looks fine. So an agent that answered
+  "Authentication required" is `no` at once, and stays so (also after a restart
+  of the runner; `state/agent-auth.json`) until a turn succeeds or the stored
+  login is another one. When the check cannot tell, a refusal counts for 30
+  minutes. A successful turn makes an agent `yes` the same way.
+
+To sign in, run `claude auth login` or `codex login` on the machine as the user
+that runs acp-web-proxy, with the agent's `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
+if `config.yaml` sets one. The next check notices.
 
 ## Updates
 

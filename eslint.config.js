@@ -36,7 +36,12 @@ export default tseslint.config(
       globals: { ...globals.node },
       parserOptions: {
         // src/ is in tsconfig.json; tests are typechecked via tsconfig.test.json.
-        projectService: { allowDefaultProject: ["test/*.ts", "vitest.config.ts"], defaultProject: "tsconfig.test.json" },
+        // The count only guards lint speed; its default (8) is less than the test files there are.
+        projectService: {
+          allowDefaultProject: ["test/*.ts", "vitest.config.ts"],
+          defaultProject: "tsconfig.test.json",
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 16,
+        },
         tsconfigRootDir: import.meta.dirname,
       },
     },

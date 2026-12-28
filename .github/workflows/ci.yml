@@ -13,8 +13,7 @@
 #   release     push to main, or a dispatch on main with release=true (sent
 #               by the Dependabot merge workflow), after `pr-gate` and
 #               `full-suite` passed in this same run: tag vX.Y.Z
-#               (= package.json), GitHub release,
-#               `[skip ci]` patch bump, pushed with the release deploy key.
+#               (X.Y from package.json, Z = commits on main), GitHub release.
 #               One at a time. A `full-ci` PR or a plain dispatch runs the same
 #               workflow as a dry run. Tags are created by the release only:
 #               a hand-pushed tag no longer starts a release.
@@ -232,15 +231,14 @@ jobs:
 
   # ------------------------------------------------------------------- release
   # Push to main (or a release=true dispatch on main), gated on `full-suite`
-  # of this run. The bump commit
-  # carries [skip ci], so it starts no run. Releases never overlap: a second
+  # of this run. Releases never overlap: a second
   # merge's release waits for the first (and if several queue up, GitHub keeps
   # only the newest, which releases everything before it). Covered on PRs by
   # `release (dry run)` below.
   release:
     name: release
     needs: [full-suite]
-    if: github.ref == 'refs/heads/main' && ((github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip ci]')) || (github.event_name == 'workflow_dispatch' && inputs.release))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release))
     concurrency:
       group: release-${{ github.repository }}
       cancel-in-progress: false
@@ -249,8 +247,6 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       publish: true
-    secrets:
-      RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
   # Same workflow, publishing off: on a `full-ci` PR or a dispatch. Catches a
   # broken version check, build stamp or package before main's release does.

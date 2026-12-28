@@ -419,6 +419,6 @@ install + smoke test on Node 20 and 22, coverage, the carrier proof
 cross-check).
 
 Releases are automatic: once the full suite passes on a push to main, CI tags
-that commit `vX.Y.Z` (the version in package.json), smoke-tests its packed
-tarball, publishes a GitHub release and pushes a `[skip ci]` patch bump to main.
-For a minor or major release, set `version` in the PR.
+it `vX.Y.Z`, smoke-tests its packed tarball and publishes a GitHub release.
+`X.Y` comes from package.json, `Z` is the number of commits on main; nothing is
+pushed to main. For a minor or major release, set `version` in the PR.

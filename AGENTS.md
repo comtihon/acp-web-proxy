@@ -47,8 +47,9 @@ assume POSIX paths and fail on Windows; CI runs on Linux.
 - One concern per PR. No drive-by refactors, renames or reformatting of code
   you are not otherwise changing.
 - Releases are automatic: every merge to `main` that passes `full-suite` is
-  tagged `vX.Y.Z` with `package.json`'s version, published as a GitHub
-  release, and followed by a `[skip ci]` patch bump on `main`. Do not touch
+  tagged `vX.Y.Z` and published as a GitHub release. `X.Y` comes from
+  `package.json`, `Z` is the number of commits on `main`; the tag names a
+  release commit next to `main` that has the full version. Do not touch
   `version` for a patch; for a minor or major release set it in the PR. Never
   create, move or delete tags: carrier pins runners to a tag's commit.
 - Update `README.md` / `docs/runners.md` in the same PR when protocol, config

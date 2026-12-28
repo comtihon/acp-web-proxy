@@ -4,7 +4,7 @@
  *
  *   control socket  wss://<url>                      (Authorization: Bearer <token>)
  *     proxy → client  _proxy/register {runner_id, agents, default_agent, labels,
- *                       version, hostname, os, arch, tz, workspace?}  → {runner_id, name}
+ *                       version, hostname, os, arch, tz, workspace?, agent_auth}  → {runner_id, name}
  *     client → proxy  _proxy/open {connection_id?, last_seq?, resume?, url?} → {connection_id}
  *     client → proxy  _proxy/close {connection_id}                    → {}
  *     client → proxy  _proxy/ping                                      → {connections}
@@ -13,6 +13,9 @@
  *                     ended; only with workspace_autoclean_days >= 0, never a live one)
  *     client → proxy  _proxy/update {ref, sha}                        → {accepted, state, reason?}
  *     proxy → client  _proxy/update_status {state, ref?, sha?, error?}  (notification)
+ *     proxy → client  _proxy/agent_auth {agents}                        (notification)
+ *                     agents, and agent_auth above: {<agent>: {signed_in: "yes" | "no" |
+ *                     "unknown", checked_at: <ISO time> | null}} for every agent (./agentAuth.ts)
  *
  *   data socket     wss://<url>/connections/<connection_id>   (one per connection)
  *     identical to a listen-mode /acp socket: raw ACP frames both ways.
@@ -31,6 +34,7 @@ import { WebSocket } from "ws";
 import type { ProxyConfig } from "./config.js";
 import { ConnectionRegistry, bindSocket } from "./server.js";
 import type { Logger } from "./log.js";
+import { AgentAuthMonitor, type AuthTimes } from "./agentAuth.js";
 import { BUILD } from "./buildinfo.js";
 
 export const VERSION = BUILD.version;
@@ -49,6 +53,8 @@ export interface DialOptions {
   onUpdate?: (params: unknown) => unknown;
   /** Extra fields of `_proxy/register` (update settings of this machine). */
   register?: Record<string, unknown>;
+  /** Other times for the login checks (tests). */
+  authTimes?: Partial<AuthTimes>;
 }
 
 export interface DialHandle {
@@ -109,6 +115,16 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
   let attempt = 0;
   registry.janitor?.start();
 
+  const notify = (method: string, params: Record<string, unknown>): boolean => {
+    if (!control || control.readyState !== WebSocket.OPEN) return false;
+    control.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+    return true;
+  };
+  // While the socket is down nothing is lost: the next register has the state.
+  const auth = new AgentAuthMonitor(cfg, log, () => void notify("_proxy/agent_auth", { agents: auth.snapshot() }), opts.authTimes);
+  registry.onLogin = (agent, signedIn) => auth.answered(agent, signedIn);
+  auth.start();
+
   const openData = (connectionId: string, lastSeq: number, url?: string) => {
     let conn = registry.get(connectionId);
     if (!conn) conn = registry.open(connectionId);
@@ -161,7 +177,7 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
     });
     ws.on("open", () => {
       log.info("control socket open", { url: dial.url, runner: dial.runner_id });
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id: "register", method: "_proxy/register", params: registerParams(cfg, opts.register) }));
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id: "register", method: "_proxy/register", params: registerParams(cfg, { ...opts.register, agent_auth: auth.snapshot() }) }));
       pinger = setInterval(() => {
         if (!alive) {
           log.warn("control socket missed pongs, dropping it");
@@ -192,6 +208,7 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
         attempt = 0;
         log.info("registered", { runner: dial.runner_id, name: msg.result?.name });
         setState("connected", { name: typeof msg.result?.name === "string" ? msg.result.name : undefined });
+        void auth.checkAll();
         return;
       }
       const reply = (result: unknown) => ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
@@ -238,16 +255,13 @@ export function startDial(cfg: ProxyConfig, log: Logger, registry = new Connecti
 
   return {
     registry,
-    notify: (method, params) => {
-      if (!control || control.readyState !== WebSocket.OPEN) return false;
-      control.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
-      return true;
-    },
+    notify,
     close: async () => {
       stopped = true;
       if (retry) clearTimeout(retry);
       control?.close();
       await registry.shutdownAll("runner stopping");
+      await auth.close();
     },
   };
 }

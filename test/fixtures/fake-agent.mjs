@@ -39,6 +39,10 @@ rl.on("line", async (line) => {
       }
       if (text.includes("slow")) await new Promise((r) => setTimeout(r, 300));
       if (text.includes("crash")) process.exit(3);
+      if (text.includes("signed-out")) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+        break;
+      }
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       break;
     }

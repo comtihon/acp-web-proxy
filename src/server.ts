@@ -58,6 +58,8 @@ export class ConnectionRegistry {
   readonly connections = new Map<string, Connection>();
   /** Clean-up of session directories under `workspace_root`; null without one. */
   readonly janitor: WorkspaceJanitor | null;
+  /** See Connection.onLogin. */
+  onLogin: ((agent: string, signedIn: boolean) => void) | null = null;
   constructor(private cfg: ProxyConfig, private log: Logger) {
     this.janitor = cfg.workspace_root
       ? new WorkspaceJanitor(cfg.workspace_root, cfg.workspace_autoclean_days, () => this.liveWorkspaceDirs(), log)
@@ -70,6 +72,7 @@ export class ConnectionRegistry {
   open(id?: string): Connection {
     const conn: Connection = new Connection(this.cfg, this.log, id, this.janitor, () => this.liveWorkspaceDirs(conn));
     this.connections.set(conn.id, conn);
+    conn.onLogin = (agent, signedIn) => this.onLogin?.(agent, signedIn);
     conn.onClose = () => {
       this.connections.delete(conn.id);
       if (this.janitor && conn.workspaceDirs.size > 0) {

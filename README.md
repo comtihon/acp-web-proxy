@@ -272,7 +272,9 @@ dial:
 
 The proxy keeps a **control** socket to `url` and announces itself with the
 request `_proxy/register {runner_id, agents, default_agent, labels, version,
-commit, hostname, os, arch, tz}`. The client asks for a connection with
+commit, hostname, os, arch, tz, agent_auth}`. `agent_auth`, and the notification
+`_proxy/agent_auth {agents}` when it changes, say which agents are signed in
+([docs/runners.md](docs/runners.md#agent-logins)). The client asks for a connection with
 `_proxy/open {connection_id?, last_seq?, resume?, url?}`; the proxy then dials
 a **data** socket to `<url>/connections/<connection_id>` which behaves exactly
 like a listen-mode `/acp` socket (`url`, if given, must be on the same origin;

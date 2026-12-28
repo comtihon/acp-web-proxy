@@ -62,7 +62,7 @@ export class ConnectionRegistry {
   onLogin: ((agent: string, signedIn: boolean) => void) | null = null;
   constructor(private cfg: ProxyConfig, private log: Logger) {
     this.janitor = cfg.workspace_root
-      ? new WorkspaceJanitor(cfg.workspace_root, cfg.workspace_autoclean_days, () => this.liveWorkspaceDirs(), log)
+      ? new WorkspaceJanitor(cfg.workspace_root, cfg.workspace_autoclean_days, () => this.liveWorkspaceDirs(), log, undefined, undefined, cfg.workspace_autoclean_default)
       : null;
     if (cfg.workspace_autoclean_days >= 0 && !cfg.workspace_root) {
       log.warn("workspace_autoclean_days is set but workspace_root is not configured; autoclean has no effect");

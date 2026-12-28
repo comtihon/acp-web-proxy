@@ -8,7 +8,7 @@
  * `install` writes a new enrollment or credentials.
  */
 
-import { readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -26,19 +26,30 @@ import { EXIT_SWITCH, Updater, updateSettings as updateSettingsOf, resultFile, t
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Days a run's directory stays after its last use when config.yaml does not say.
+ * Runners only: listen mode and a `dial:` config of one's own keep everything.
+ */
+export const RUNNER_AUTOCLEAN_DAYS = 7;
+
 export function loadRunnerConfig(home: Home, runnerId: string, token: string, carrierUrl: string, broker: BrokerSpec | null = null): ProxyConfig {
   const raw = (parseYaml(readFileSync(home.configFile, "utf8")) ?? {}) as Record<string, unknown>;
   const carrier = (raw.carrier ?? {}) as Record<string, unknown>;
   delete raw.carrier;
   delete raw.updates;
   const dial = (raw.dial ?? {}) as Record<string, unknown>;
-  return normalizeConfig({
+  const cfg = normalizeConfig({
     state_dir: home.stateDir,
     ...raw,
     listen: null,
     broker,
     dial: { ...dial, url: connectUrl(String(carrier.url ?? carrierUrl)), token, runner_id: runnerId },
   });
+  if (cfg.workspace_root && (raw.workspace_autoclean_days === undefined || raw.workspace_autoclean_days === null)) {
+    cfg.workspace_autoclean_days = RUNNER_AUTOCLEAN_DAYS;
+    cfg.workspace_autoclean_default = true;
+  }
+  return cfg;
 }
 
 /** The device key file: `broker.device_key_file` in config.yaml, else the home default. */
@@ -97,6 +108,30 @@ export async function ensureDeviceKey(home: Home, creds: Credentials, log: Logge
   return { device_key_file: file };
 }
 
+/**
+ * Remove what connections of a killed runner left in its state directory:
+ * launch.json and the agent's TMPDIR, which a shutdown deletes. Nothing is
+ * resumed from there. A day of grace, in case a second runner uses this home.
+ */
+export function removeLeftState(dir: string, log: Logger, now = Date.now()): void {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return; // no state yet
+  }
+  for (const e of entries) {
+    const path = join(dir, e.name);
+    if (!e.isDirectory() || !existsSync(join(path, "launch.json")) || now - mtime(path) < 24 * 60 * 60 * 1000) continue;
+    try {
+      rmSync(path, { recursive: true, force: true });
+      log.info("removed state of an earlier connection", { dir: path });
+    } catch (err) {
+      log.warn("could not remove state of an earlier connection", { dir: path, err: String(err) });
+    }
+  }
+}
+
 function mtime(file: string): number {
   try {
     return statSync(file).mtimeMs;
@@ -119,6 +154,7 @@ export async function runRunner(home: Home, log: Logger): Promise<void> {
   const supervised = process.env.ACP_WEB_PROXY_SUPERVISED === "1";
   // Under the supervisor, runner.pid is the supervisor's (stopping it stops both).
   if (!supervised) writePid(home);
+  removeLeftState(home.stateDir, log);
   let stopping = false;
   let dial: DialHandle | null = null;
   const stop = async (sig: string) => {

@@ -119,7 +119,7 @@ describe("dial hardening", () => {
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { runner_id: "r1", name: "laptop" } }));
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "_proxy/open", params: { connection_id: "c1", url: "ws://evil.example/x" } }));
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "_proxy/open", params: { connection_id: "c2", resume: true } }));
-        } else if (msg.id !== undefined) replies.push(msg);
+        } else if ("id" in msg) replies.push(msg);
       });
     });
     const states: Array<[DialState, string | undefined]> = [];

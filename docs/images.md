@@ -86,7 +86,23 @@ docker run -d -v runner-home:/var/lib/acp-web-proxy -e CLAUDE_CODE_OAUTH_TOKEN a
 ```
 
 `--updates off`: carrier cannot replace the proxy inside an image; ship a new
-image instead. On a platform without volumes (Cloud Run) store the three files
+image instead.
+
+To let the proxy update itself in a container, enroll with `--updates carrier`
+and start `supervise` instead of `run`. This needs:
+
+- a writable volume at `/var/lib/acp-web-proxy`: new versions go to `versions/`
+  there and survive a recreated container;
+- an image built with `ACP_WEB_PROXY_COMMIT` (see [Build](#build)), so carrier can
+  tell which release it runs;
+- network access to GitHub and the npm registry, and memory for the build (about
+  1.3 GB at the peak).
+
+The installed version is started even when a later image has a newer proxy. To
+prefer the image, clear `versions.json` in the home before starting `supervise`.
+Only the proxy updates itself; the agent CLI and its adapter need a new image.
+
+On a platform without volumes (Cloud Run) store the three files
 of the enrolled home (`config.yaml`, `credentials.json`, `device-key.json`) as
 secrets and mount them at `/var/lib/acp-web-proxy`. The runner holds no
 inbound port, but it has to stay up: on Cloud Run use one always-on instance

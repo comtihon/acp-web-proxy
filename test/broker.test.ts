@@ -242,6 +242,7 @@ describe("broker forwarder", () => {
         systemPrompt: "keep",
         carrier: {
           credentials: { ANTHROPIC_BASE_URL: "https://c.example/llm-proxy/anthropic", ANTHROPIC_API_KEY: "g" },
+          extra: { llm_base_url: "https://c.example/llm-proxy/openrouter", llm_provider: "openrouter" },
           mcp_servers: [{ name: "jira", url: "https://c.example/mcp/proxy/jira", api_key: "g" }],
         },
       },
@@ -256,8 +257,13 @@ describe("broker forwarder", () => {
     expect(out._meta.carrier.credentials.ANTHROPIC_BASE_URL).toMatch(/\/0\/llm-proxy\/anthropic$/);
     expect(out._meta.carrier.credentials.ANTHROPIC_API_KEY).toBe("g");
     expect(out._meta.carrier.mcp_servers[0].url).toBe(out.mcpServers[0].url);
+    expect(out._meta.carrier.extra.llm_base_url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/0\/llm-proxy\/openrouter$/);
+    expect(out._meta.carrier.extra.llm_provider).toBe("openrouter");
     expect(out._meta.systemPrompt).toBe("keep");
     expect(fwd.rewriteSessionParams({ cwd: "/w", mcpServers: [] })).toBeNull();
+    // A provider's own address is not carrier's to forward.
+    const direct = { _meta: { carrier: { extra: { llm_base_url: "https://openrouter.ai/api/v1" } } } };
+    expect(fwd.rewriteSessionParams(direct)).toBeNull();
   });
 });
 

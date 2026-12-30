@@ -378,7 +378,7 @@ Carrier can give an agent a run-scoped grant and URLs of its broker
 credentials, and require proof of which agent sends each request. With
 `broker` set, the proxy rewrites those URLs in `session/new` / `session/load`
 (ACP `mcpServers[].url`, and `_meta.carrier.credentials` /
-`_meta.carrier.mcp_servers[].url`) to a forwarder on 127.0.0.1 that adds the
+`_meta.carrier.extra.llm_base_url` / `_meta.carrier.mcp_servers[].url`) to a forwarder on 127.0.0.1 that adds the
 proof and streams the request on. The agent needs no changes.
 
 ```yaml

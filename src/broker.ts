@@ -253,7 +253,8 @@ export class BrokerForwarder {
   /**
    * `session/new` / `session/load` params with broker URLs pointed at the
    * forwarder: ACP `mcpServers[].url`, and in carrier's `_meta.carrier` the
-   * `credentials` (LLM base URLs) and `mcp_servers[].url`. Null: nothing to change.
+   * `credentials` (LLM base URLs), `extra.llm_base_url` and `mcp_servers[].url`.
+   * Null: nothing to change.
    */
   rewriteSessionParams(params: unknown): Record<string, unknown> | null {
     if (!params || typeof params !== "object") return null;
@@ -278,6 +279,8 @@ export class BrokerForwarder {
       if (carrier.credentials && typeof carrier.credentials === "object") {
         c.credentials = Object.fromEntries(Object.entries(carrier.credentials as Record<string, unknown>).map(([k, v]) => [k, swap(v)]));
       }
+      const extra = carrier.extra as Record<string, unknown> | null | undefined;
+      if (extra && typeof extra === "object" && "llm_base_url" in extra) c.extra = { ...extra, llm_base_url: swap(extra.llm_base_url) };
       if ("mcp_servers" in carrier) c.mcp_servers = servers(carrier.mcp_servers);
       out._meta = { ...meta, carrier: c };
     }

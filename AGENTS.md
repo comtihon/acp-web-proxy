@@ -38,14 +38,16 @@ assume POSIX paths and fail on Windows; CI runs on Linux.
 
 ## Workflow
 
-- Work on a branch and open a PR against `main`. Never push to `main`, never
-  force-push a shared branch, never merge your own PR.
+- Work on a branch and open a PR against `staging`. Never push to `staging` or
+  `main`, never force-push a shared branch, never merge your own PR.
 - Small, focused commits in the history's style: Conventional Commits with an
   optional scope (`feat(broker): …`, `fix: …`, `ci: …`, `docs: …`), imperative,
   lower case, a body that says why. Bug fixes found along the way go in their
   own commit.
 - One concern per PR. No drive-by refactors, renames or reformatting of code
   you are not otherwise changing.
+- Every merge to `staging` makes the pre-release `vX.Y.Z-staging.N`; a pull
+  request from `staging` to `main` releases.
 - Releases are automatic: every merge to `main` that passes `full-suite` is
   tagged `vX.Y.Z` and published as a GitHub release. `X.Y` comes from
   `package.json`, `Z` is the number of commits on `main`; the tag names a
@@ -66,7 +68,7 @@ assume POSIX paths and fail on Windows; CI runs on Linux.
    anything a released install depends on, add the `full-ci` label to the PR:
    it runs `full-suite` (pack, install, smoke test on Node 20 and 22, coverage,
    the carrier verifier cross-check) and the release dry run. `full-suite`
-   also runs on every push to `main`, before its release.
+   also runs on every push to `main` and `staging`, before their builds.
 5. Docs updated; PR description says what changed, why, and how it was tested.
 
 ## TypeScript

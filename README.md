@@ -200,8 +200,8 @@ workspace_autoclean_days: 7   # -1 never (default; installed runners: 7), 0 when
 
 Session directories are the direct children of `workspace_root` (carrier runs
 each step in `<workspace_root>/<run_id>`). One is *live* while an open
-connection uses it as its `session/new` / `session/load` `cwd` (or a path
-below it) or as `config.workspace.dir`; a live directory is never deleted.
+connection opened a session (`session/new`, `load`, `resume`, `fork`) with it as
+`cwd` (or a path below it) or as `config.workspace.dir`; a live directory is never deleted.
 
 - `-1`: nothing is ever deleted, and `_proxy/remove_workspace` is refused
   (`reason: "disabled"`).
@@ -267,7 +267,7 @@ The `.tmp-<name>` scratch dir is removed on session end **always**, by design:
 agents keep resume state in their home directories, not in `TMPDIR`, so nothing
 that must survive a session may be put there.
 
-Path checks for a `session/new` / `session/load` `cwd` (and a `cwd` chosen by
+Path checks for the `cwd` of a session that is opened (and a `cwd` chosen by
 the prepare hook) under `workspace_root`: a first component starting with `.` is
 refused (reserved), every existing component from the root down is `lstat`ed
 and any symlink, dangling ones included, is refused, and a `cwd` nested inside
@@ -321,7 +321,7 @@ for good when the client refuses the token (HTTP 401/403, close 4401/4403).
 ```yaml
 policy:
   allow_launch_env: false   # ignore `env` in _proxy/launch
-  allow_stdio_mcp: false    # drop stdio MCP servers from session/new and session/load
+  allow_stdio_mcp: false    # drop stdio MCP servers from session/new, load, resume and fork
 ```
 
 Both default to `true`; `install` turns them off, so a remote client cannot
@@ -376,7 +376,7 @@ agent its own under `agents.<name>.env` if it needs one.
 Carrier can give an agent a run-scoped grant and URLs of its broker
 (`<carrier>/mcp/proxy/<server>`, `<carrier>/llm-proxy/<provider>`) instead of
 credentials, and require proof of which agent sends each request. With
-`broker` set, the proxy rewrites those URLs in `session/new` / `session/load`
+`broker` set, the proxy rewrites those URLs in `session/new`, `load`, `resume` and `fork`
 (ACP `mcpServers[].url`, and `_meta.carrier.credentials` /
 `_meta.carrier.extra.llm_base_url` / `_meta.carrier.mcp_servers[].url`) to a forwarder on 127.0.0.1 that adds the
 proof and streams the request on. The agent needs no changes.

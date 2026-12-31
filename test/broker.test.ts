@@ -371,7 +371,7 @@ describe("enrollment poll proof", () => {
 });
 
 describe("proxy integration", () => {
-  it("hands the agent forwarder URLs in session/new when broker identity is configured", async () => {
+  it.each(["session/new", "session/load", "session/resume", "session/fork"])("hands the agent forwarder URLs in %s when broker identity is configured", async (method) => {
     const { startServer } = await import("../src/server.js");
     const { WebSocket } = await import("ws");
     const carrier = await fakeCarrier();
@@ -402,7 +402,7 @@ describe("proxy integration", () => {
       return frames.find((f) => f.id === id);
     };
     await call(1, "initialize", {});
-    const created = await call(2, "session/new", {
+    const created = await call(2, method, {
       cwd: dir,
       mcpServers: [{ type: "http", name: "jira", url: `${carrier.origin}/mcp/proxy/jira`, headers: [] }],
       _meta: { carrier: { credentials: { ANTHROPIC_BASE_URL: `${carrier.origin}/llm-proxy/anthropic` } } },

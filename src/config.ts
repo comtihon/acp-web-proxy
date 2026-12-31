@@ -66,7 +66,7 @@ export interface DialSpec {
 export interface PolicySpec {
   /** Honour `env` in `_proxy/launch`. */
   allow_launch_env: boolean;
-  /** Pass stdio (local command) MCP servers in session/new and session/load. */
+  /** Pass stdio (local command) MCP servers in the requests that open a session (session/new, load, resume, fork). */
   allow_stdio_mcp: boolean;
 }
 
@@ -89,7 +89,7 @@ export interface ProxyConfig {
   policy: PolicySpec;
   /**
    * Runner workspace: reported to the client on registration, and a session's
-   * `cwd` inside it is created on session/new and session/load.
+   * `cwd` inside it is created when a session is opened.
    */
   workspace_root?: string;
   /**

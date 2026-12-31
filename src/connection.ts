@@ -66,6 +66,11 @@ function idKey(id: unknown): string {
   return JSON.stringify(id);
 }
 
+/** ACP requests that open a session: each takes a `cwd` and MCP servers, so policy, path checks and the broker apply to all. */
+const SESSION_OPENERS = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
+
+const opensSession = (method: string | undefined): method is string => method !== undefined && SESSION_OPENERS.has(method);
+
 export class Connection {
   readonly id: string;
   agentName: string | null = null;
@@ -304,9 +309,9 @@ export class Connection {
     }
   }
 
-  /** session/new|load with carrier broker URLs routed through the identity forwarder. */
+  /** A request that opens a session, with carrier broker URLs routed through the identity forwarder. */
   private async applyBroker(msg: JsonRpc): Promise<string | null> {
-    if (msg.method !== "session/new" && msg.method !== "session/load") return null;
+    if (!opensSession(msg.method)) return null;
     try {
       const pending = brokerForwarder(this.cfg.broker, this.log);
       if (!pending) return null;
@@ -322,8 +327,8 @@ export class Connection {
   /** Point the agent's git credential helper at this session's grant (gitCredential.ts), or at nothing. */
   private async updateGitCredentials(method: string, params: Record<string, unknown> | null): Promise<void> {
     const source = params ? gitCredentialSource(params) : null;
-    // A session/load that names no grant (a re-attach) keeps the session/new one.
-    if (!source && method === "session/load") return;
+    // Going on with a session without naming a grant (a re-attach) keeps the session/new one.
+    if (!source && method !== "session/new") return;
     try {
       await writeGitCredentialSource(join(this.stateDir, GIT_CREDENTIALS_FILE), source);
       if (source) this.log.info("git credentials available to the agent", { connection: this.id });
@@ -339,7 +344,7 @@ export class Connection {
    */
   private async ensureWorkspace(msg: JsonRpc): Promise<string | null> {
     const root = this.cfg.workspace_root;
-    if (!root || (msg.method !== "session/new" && msg.method !== "session/load")) return null;
+    if (!root || !opensSession(msg.method)) return null;
     const cwd = (msg.params as { cwd?: unknown } | undefined)?.cwd;
     if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
     const rel = relative(resolve(root), resolve(cwd));
@@ -356,8 +361,8 @@ export class Connection {
     if (name && this.janitor) await this.janitor.awaitRemoval(name);
     if (this.closed) return null; // connection shut down while waiting for removal
     try {
-      if (!existsSync(cwd) && msg.method === "session/load") {
-        this.log.warn("session/load cwd no longer exists (may have been cleaned up); creating empty", { connection: this.id, cwd });
+      if (!existsSync(cwd) && msg.method !== "session/new") {
+        this.log.warn("session cwd no longer exists (may have been cleaned up); creating empty", { connection: this.id, method: msg.method, cwd });
       }
       mkdirSync(cwd, { recursive: true });
     } catch (err) {
@@ -369,7 +374,7 @@ export class Connection {
   /** The frame to send instead of the client's, when policy changes it. */
   private applyPolicy(msg: JsonRpc): string | null {
     if (this.cfg.policy.allow_stdio_mcp) return null;
-    if (msg.method !== "session/new" && msg.method !== "session/load") return null;
+    if (!opensSession(msg.method)) return null;
     const params = msg.params as { mcpServers?: Array<Record<string, unknown>> } | undefined;
     if (!Array.isArray(params?.mcpServers)) return null;
     // ACP: http/sse servers carry a `type`; stdio servers (a local command) do not.

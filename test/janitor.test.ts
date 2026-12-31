@@ -837,6 +837,16 @@ describe("workspace path hardening (review round 8)", () => {
     expect((await b.call("session/new", { cwd: join(root, "run-2"), mcpServers: [] })).error).toBeUndefined();
   });
 
+  it.each(["session/load", "session/resume", "session/fork"])("checks the cwd of %s like that of session/new", async (method) => {
+    const root = newRoot();
+    const h = await serve(cfg({ workspace_root: root }));
+    const c = await client(h.port);
+    await c.call("_proxy/launch");
+    expect(msg(await c.call(method, { cwd: join(root, ".carrier-sync"), mcpServers: [] }))).toMatch(/refused/);
+    expect((await c.call(method, { cwd: join(root, "run-1"), mcpServers: [] })).error).toBeUndefined();
+    expect(h.registry.liveWorkspaceDirs().size).toBe(1);
+  });
+
   it("refuses a symlinked cwd selected by the prepare hook and spawns no agent", async () => {
     const root = newRoot();
     const target = sessionDir(newRoot(), "outside", 0);

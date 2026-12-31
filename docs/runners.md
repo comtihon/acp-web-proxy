@@ -249,7 +249,8 @@ and the previous build; older ones are removed. Running `install` again resets
 to the globally installed version.
 
 `acp-web-proxy status` shows the running version and commit and the update
-mode. A runner started with `run` directly (not by the supervisor, e.g. a
+mode. `run` started directly (a container's command) supervises itself unless
+`updates.mode` is `off`. A runner before that change started with `run` (e.g. a
 service installed by 0.4.x) refuses updates: run `install` once more.
 
 ### Releases

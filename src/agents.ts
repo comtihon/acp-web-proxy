@@ -16,15 +16,24 @@ export interface KnownAgent {
   pkg?: string;
   /** Command when the CLI speaks ACP itself. */
   native?: string[];
+  /** Environment written with the command into a new config.yaml. */
+  env?: Record<string, string>;
 }
+
+/**
+ * Without it the adapter lets Codex review risky actions itself instead of
+ * asking the client. Leaves the sandbox of the user's config.toml alone, which
+ * INITIAL_AGENT_MODE would override.
+ */
+const CODEX_ASKS_USER = '{"approvals_reviewer":"user"}';
 
 export const KNOWN_AGENTS: KnownAgent[] = [
   { name: "claude", cli: "claude", adapter: "claude-agent-acp", pkg: "@agentclientprotocol/claude-agent-acp" },
-  { name: "codex", cli: "codex", adapter: "codex-acp", pkg: "@agentclientprotocol/codex-acp" },
+  { name: "codex", cli: "codex", adapter: "codex-acp", pkg: "@agentclientprotocol/codex-acp", env: { CODEX_CONFIG: CODEX_ASKS_USER } },
   { name: "gemini", cli: "gemini", native: ["gemini", "--experimental-acp"] },
 ];
 
-export type AgentCommands = Record<string, { command: string[] }>;
+export type AgentCommands = Record<string, { command: string[]; env?: Record<string, string> }>;
 
 /**
  * An adapter on PATH wins over npx: the user chose that version. Its name does
@@ -45,7 +54,7 @@ export function detectAgents(only?: string[], env: NodeJS.ProcessEnv = process.e
   const out: AgentCommands = {};
   for (const agent of KNOWN_AGENTS) {
     const wanted = only ? only.includes(agent.name) : !!(which(agent.cli, env) || (agent.adapter && which(agent.adapter, env)));
-    if (wanted) out[agent.name] = { command: commandFor(agent, env) };
+    if (wanted) out[agent.name] = { command: commandFor(agent, env), ...(agent.env ? { env: { ...agent.env } } : {}) };
   }
   for (const name of only ?? []) {
     if (!out[name]) throw new Error(`unknown agent '${name}' (known: ${KNOWN_AGENTS.map((a) => a.name).join(", ")})`);

@@ -222,6 +222,13 @@ change. What to do depends on the `command` of `agents.codex` there:
   npm install -g @agentclientprotocol/codex-acp
   ```
 
+In both cases add this to `agents.codex`, so that you are asked before risky
+actions as before (new installs and the image have it):
+
+```yaml
+    env: {CODEX_CONFIG: '{"approvals_reviewer":"user"}'}
+```
+
 `install` prefers a `codex-acp` on PATH too and cannot tell the two apart by
 name: with the old one installed, a new runner uses it until it is replaced.
 
@@ -236,10 +243,12 @@ What is different for a client:
 | Quota | not reported | `quota/status`, `quota/status_update` |
 | Usage limit | error `-32603` | error `-32003` ([Usage limits](#usage-limits)) |
 
-Without permission settings of its own, a new session starts in `agent`, where
-Codex reviews actions itself and asks the client less often. To have the client
-asked, set `INITIAL_AGENT_MODE: workspace-write` in `agents.codex.env`, or have
-the client select that mode.
+Without the `CODEX_CONFIG` above, a new session starts in `agent`, where Codex
+reviews actions itself and asks the client less often. With it, a directory
+without Codex settings starts in `workspace-write` (the old adapter: `read-only`
+until the directory was trusted), and a `sandbox_mode` in your `config.toml`
+stays. The value wins over `approvals_reviewer` in `config.toml`: remove it to
+let Codex review. `INITIAL_AGENT_MODE` overrides your sandbox setting too.
 
 ## Updates
 

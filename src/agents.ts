@@ -20,12 +20,17 @@ export interface KnownAgent {
 
 export const KNOWN_AGENTS: KnownAgent[] = [
   { name: "claude", cli: "claude", adapter: "claude-agent-acp", pkg: "@agentclientprotocol/claude-agent-acp" },
-  { name: "codex", cli: "codex", adapter: "codex-acp", pkg: "@zed-industries/codex-acp" },
+  { name: "codex", cli: "codex", adapter: "codex-acp", pkg: "@agentclientprotocol/codex-acp" },
   { name: "gemini", cli: "gemini", native: ["gemini", "--experimental-acp"] },
 ];
 
 export type AgentCommands = Record<string, { command: string[] }>;
 
+/**
+ * An adapter on PATH wins over npx: the user chose that version. Its name does
+ * not say which package it is from: the deprecated `@zed-industries/codex-acp`
+ * installs a `codex-acp` too (docs/runners.md, "Codex adapter").
+ */
 export function commandFor(agent: KnownAgent, env: NodeJS.ProcessEnv = process.env): string[] {
   if (agent.adapter && which(agent.adapter, env)) return [agent.adapter];
   if (agent.pkg) return ["npx", "-y", agent.pkg];

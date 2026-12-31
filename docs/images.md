@@ -6,14 +6,15 @@ Cloud Run, a VM or `docker run`:
 | Image | Dockerfile | Agent | ACP adapter |
 |---|---|---|---|
 | `acp-web-proxy:claude` | [`images/claude/Dockerfile`](../images/claude/Dockerfile) | Claude Code (`@anthropic-ai/claude-code`) | `claude-agent-acp` (`@agentclientprotocol/claude-agent-acp`) |
-| `acp-web-proxy:codex` | [`images/codex/Dockerfile`](../images/codex/Dockerfile) | Codex (`@openai/codex`) | `codex-acp` (`@zed-industries/codex-acp`) |
+| `acp-web-proxy:codex` | [`images/codex/Dockerfile`](../images/codex/Dockerfile) | Codex (`@openai/codex`) | `codex-acp` (`@agentclientprotocol/codex-acp`) |
 
 Both build on the `agent-base` target of the root [`Dockerfile`](../Dockerfile):
 the proxy built from this checkout, `git`, `openssh-client`, `ripgrep`, and
 `tini` as PID 1. They run as `node` (uid 1000) in `/workspace`. Agent versions
 are pinned with build args (`CLAUDE_CODE_VERSION`, `CLAUDE_AGENT_ACP_VERSION`,
 `CODEX_VERSION`, `CODEX_ACP_VERSION`); the image is the version, so nothing
-updates itself inside a container.
+updates itself inside a container. The Codex adapter runs the image's `codex`
+(`CODEX_PATH`), so keep `CODEX_VERSION` at the version the adapter depends on.
 
 ## Build
 
@@ -48,7 +49,9 @@ When a subscription runs out of quota, carrier parks the step
 
 **Codex**
 
-- An API key: `CODEX_API_KEY` or `OPENAI_API_KEY`.
+- An API key: `CODEX_API_KEY` or `OPENAI_API_KEY`. The adapter uses it once the
+  client calls `authenticate` with `api-key` (carrier: `agent_input.acp_auth_method`),
+  or without that when `DEFAULT_AUTH_REQUEST='{"methodId":"api-key"}'` is set.
 - A ChatGPT plan: `codex login --device-auth` writes `auth.json` into
   `$CODEX_HOME` (`/home/node/.codex`) and refreshes it itself, so mount a
   writable, persistent volume there and log in once inside the container:

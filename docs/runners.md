@@ -268,7 +268,7 @@ the tag, and checks it got that commit.
 ```yaml
 policy:
   allow_launch_env: false   # ignore `env` in _proxy/launch
-  allow_stdio_mcp: false    # drop stdio (local command) MCP servers from session/new and session/load
+  allow_stdio_mcp: false    # drop stdio (local command) MCP servers from session/new, load, resume and fork
 ```
 
 A runner executes what carrier asks on the user's machine; these keep carrier

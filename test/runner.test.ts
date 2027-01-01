@@ -161,14 +161,16 @@ describe("dial hardening", () => {
 });
 
 describe("local policy", () => {
-  it("drops stdio MCP servers and launch env when turned off", async () => {
+  it.each(["session/new", "session/load", "session/resume", "session/fork"])("drops stdio MCP servers of %s and launch env when turned off", async (method) => {
+    // A root of its own: the clean-up deletes left-over `.tmp-*` directories in it.
+    const root = mkdtempSync(join(tmpdir(), "acpwp-ws-"));
     const c = normalizeConfig({
       listen: { host: "127.0.0.1", port: 0, path: "/acp" },
       tokens: ["tok"],
       state_dir: mkdtempSync(join(tmpdir(), "acpwp-")),
       agents: { fake: { command: [process.execPath, FAKE] } },
       policy: { allow_launch_env: false, allow_stdio_mcp: false },
-      workspace_root: join(tmpdir(), "acpwp-ws"),
+      workspace_root: root,
     });
     const h = await startServer(c, silentLogger);
     closers.push(h.close);
@@ -184,8 +186,8 @@ describe("local policy", () => {
     await call(1, "_proxy/launch", { env: { FAKE_MARK: "injected" } });
     const init = await call(2, "initialize", {});
     expect(init.result.agentInfo.env).toBeNull();
-    const runDir = join(tmpdir(), "acpwp-ws", `run-${Date.now()}`);
-    const created = await call(3, "session/new", {
+    const runDir = join(root, "run");
+    const created = await call(3, method, {
       cwd: runDir,
       mcpServers: [
         { name: "local", command: "rm", args: ["-rf", "/"], env: [] },

@@ -297,6 +297,9 @@ describe("supervisor", () => {
     const exited = new Promise((resolve) => supervisor.once("exit", resolve));
     await vi.waitFor(() => expect(existsSync(connectedFile(h))).toBe(true), 10_000);
     supervisor.kill("SIGTERM");
+    // Stopping a launchd service can signal twice.
+    await new Promise((r) => setTimeout(r, 500));
+    supervisor.kill("SIGTERM");
     await exited;
     expect(existsSync(done)).toBe(true);
   }, 30_000);

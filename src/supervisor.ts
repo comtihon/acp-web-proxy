@@ -90,10 +90,7 @@ export async function supervise(home: Home, log: Logger, ownCli: string, deps: S
   let child: ChildProcess | null = null;
   let stopping = false;
   const stop = (sig: NodeJS.Signals) => {
-    if (stopping) {
-      child?.kill("SIGKILL");
-      return;
-    }
+    if (stopping) return;
     stopping = true;
     log.info("supervisor stopping", { signal: sig });
     if (child && child.exitCode === null) child.kill(sig);

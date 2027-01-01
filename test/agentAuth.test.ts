@@ -37,7 +37,7 @@ function machine(cli: "claude" | "codex") {
   const spec: AgentSpec = { command: [process.execPath, FAKE_AGENT, cli === "claude" ? "claude-agent-acp" : "codex-acp"], env };
   const says = (v: Record<string, unknown>) => writeFileSync(file, JSON.stringify({ version: "2.1.358 (Claude Code)", code: 0, ...v }));
   const claude = (loggedIn: boolean, more: Record<string, unknown> = {}, rest: Record<string, unknown> = {}) =>
-    says({ stdout: JSON.stringify({ loggedIn, authMethod: loggedIn ? "claude.ai" : "none", email: loggedIn ? EMAIL : undefined, loginExpiresAt: loggedIn ? "2027-01-01" : null, ...more }), code: loggedIn ? 0 : 1, ...rest });
+    says({ stdout: JSON.stringify({ loggedIn, authMethod: loggedIn ? "claude.ai" : "none", email: loggedIn ? EMAIL : undefined, loginExpiresAt: loggedIn ? "2101-01-01" : null, ...more }), code: loggedIn ? 0 : 1, ...rest });
   const calls = () => {
     try {
       return readFileSync(`${file}.calls`, "utf8").trim().split("\n");
@@ -202,7 +202,7 @@ describe("telling carrier", () => {
     const file = join(state_dir, "agent-auth.json");
     await until(() => { try { return readFileSync(file, "utf8").includes('"login":"'); } catch { return false; } });
     for (const text of [c.raw.join("\n"), JSON.stringify(lines), readFileSync(file, "utf8")]) {
-      expect(text).not.toMatch(/example\.com|Secret Org|claude\.ai|2027-01-01/);
+      expect(text).not.toMatch(/example\.com|Secret Org|claude\.ai|2101-01-01/);
     }
     expect(Object.keys(c.heard.at(-1)!.agents.claude).sort()).toEqual(["checked_at", "signed_in"]);
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);

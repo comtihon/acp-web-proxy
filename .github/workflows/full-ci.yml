@@ -12,7 +12,7 @@ name: Full CI
 
 on:
   pull_request:
-    branches: ["main"]
+    branches: ["main", "staging"]
     types: [labeled]
 
 permissions: {}

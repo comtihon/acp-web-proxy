@@ -3,16 +3,18 @@
 #   cheap tier  every PR and push: actionlint, ESLint, tsc (src + tests),
 #               vitest, gitleaks, OSV. Aggregated by `pr-gate`: the
 #               branch-protection check.
-#   full tier   push to main, PR labelled `full-ci`,
+#   full tier   push to main or staging, PR labelled `full-ci`,
 #               workflow_dispatch, weekly schedule: build, npm pack, install
 #               the tarball like a user would and smoke-test the installed CLI
 #               end to end (Node 20 and 22); the whole vitest suite on Node 22
 #               with the carrier proof cross-check required, plus coverage;
 #               the claude and codex agent images build and start.
 #               Aggregated by `full-suite`.
-#   release     push to main, or a dispatch on main with release=true (sent
-#               by the Dependabot merge workflow), after `pr-gate` and
-#               `full-suite` passed in this same run: tag vX.Y.Z
+#   staging     push to staging, or a dispatch on it (sent by the Dependabot
+#               merge workflow), after `full-suite`: pre-release
+#               vX.Y.Z-staging.N, which carrier can be told to roll out.
+#   release     push to main, or a dispatch on main with release=true, after
+#               `pr-gate` and `full-suite` passed in this same run: tag vX.Y.Z
 #               (X.Y from package.json, Z = commits on main), GitHub release.
 #               One at a time. A `full-ci` PR or a plain dispatch runs the same
 #               workflow as a dry run. Tags are created by the release only:
@@ -29,27 +31,27 @@ name: CI
 
 on:
   pull_request:
-    branches: ["main"]
+    branches: ["main", "staging"]
     # Not `labeled`: only `full-ci` changes what runs, and full-ci.yml starts
     # that run. Any other label would repeat CI on an unchanged commit.
     types: [opened, synchronize, reopened]
   push:
     # Branches only: the release's own tag push must not start a run (it is
     # made with a deploy key, whose pushes do trigger workflows).
-    branches: ["main"]
+    branches: ["main", "staging"]
   workflow_dispatch:
     inputs:
       release:
         description: >-
-          On main: publish a release, as a push to main would (the Dependabot
-          merge workflow dispatches this, since its GITHUB_TOKEN merge starts no
-          push run). Off: release dry run.
+          On main: publish a release, as a push to main would. Off: release dry
+          run; on staging: a staging build (the Dependabot merge workflow
+          dispatches that, since its GITHUB_TOKEN merge starts no push run).
         type: boolean
         default: false
   schedule:
     - cron: "29 5 * * 1" # Monday 05:29 UTC
 
-# Supersede older runs of the same PR. Pushes to main are never cancelled: a
+# Supersede older runs of the same PR. Pushes to main and staging are never cancelled: a
 # cancelled main run would skip its release.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
@@ -248,12 +250,29 @@ jobs:
     with:
       publish: true
 
+  # ------------------------------------------------------------------- staging
+  # A build of `staging` to try before a release, published as a pre-release.
+  # One at a time, as releases.
+  staging:
+    name: staging
+    needs: [full-suite]
+    if: github.ref == 'refs/heads/staging' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: staging-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      publish: true
+      channel: staging
+
   # Same workflow, publishing off: on a `full-ci` PR or a dispatch. Catches a
   # broken version check, build stamp or package before main's release does.
   release-dry-run:
     name: release (dry run)
     needs: [full-suite]
-    if: (github.event_name == 'workflow_dispatch' && !(inputs.release && github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/staging' && !(inputs.release && github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
     permissions:
       contents: read
     uses: ./.github/workflows/release.yml

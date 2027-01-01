@@ -27,7 +27,7 @@ Frames are relayed **unmodified**; the proxy only adds methods under the
 ## Connect your machine to carrier
 
 ```bash
-npx -y github:comtihon/acp-web-proxy install https://carrier.example.com
+npx -y github:comtihon/acp-web-proxy#main install https://carrier.example.com
 ```
 
 This finds the coding agents installed here (Claude Code, Codex, Gemini CLI),
@@ -439,7 +439,7 @@ package installed as `typescript` for its JavaScript compiler API.
 
 CI runs in tiers (`.github/workflows/ci.yml`): `pr-gate` on every PR and push
 (lint, typecheck, tests, actionlint, gitleaks, osv-scanner), `full-suite` on
-pushes to main, PRs labelled `full-ci`, dispatch and weekly (pack +
+pushes to main and staging, PRs labelled `full-ci`, dispatch and weekly (pack +
 install + smoke test on Node 20 and 22, coverage, the carrier proof
 cross-check).
 
@@ -447,3 +447,5 @@ Releases are automatic: once the full suite passes on a push to main, CI tags
 it `vX.Y.Z`, smoke-tests its packed tarball and publishes a GitHub release.
 `X.Y` comes from package.json, `Z` is the number of commits on main; nothing is
 pushed to main. For a minor or major release, set `version` in the PR.
+Development happens on `staging`: a push there makes the pre-release
+`vX.Y.Z-staging.N` the same way.

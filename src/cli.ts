@@ -180,7 +180,8 @@ function runSync(argv: string[]): { ok: boolean; out: string } {
 function stableCliPath(args: Args): string {
   const self = realpathSync(fileURLToPath(import.meta.url));
   if (!/[\\/]_npx[\\/]/.test(self) || args["no-global"]) return self;
-  const spec = process.env.ACP_WEB_PROXY_PACKAGE || "github:comtihon/acp-web-proxy";
+  // `main` is released code; the default branch, staging, is not.
+  const spec = process.env.ACP_WEB_PROXY_PACKAGE || "github:comtihon/acp-web-proxy#main";
   say(`Installing acp-web-proxy globally (npm install -g ${spec}) …`);
   const inst = runSync(["npm", "install", "-g", spec]);
   if (!inst.ok) throw new Error(`npm install -g ${spec} failed:\n${inst.out}`);

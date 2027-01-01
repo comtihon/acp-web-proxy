@@ -53,6 +53,11 @@ export function readUpdateSettings(home: Home): UpdateSettings {
 export interface SupervisorDeps {
   spawnRunner?(cli: string, home: Home): ChildProcess;
   sleep?(ms: number): Promise<void>;
+  /**
+   * Fail when the installed version keeps crashing on start and there is none to
+   * go back to. For a container, whose restart policy and alerts see only its exit.
+   */
+  failOnCrashes?: boolean;
   /** Stop after this many runner starts (tests). */
   maxStarts?: number;
 }
@@ -85,12 +90,15 @@ export async function supervise(home: Home, log: Logger, ownCli: string, deps: S
   let child: ChildProcess | null = null;
   let stopping = false;
   const stop = (sig: NodeJS.Signals) => {
-    if (stopping) return;
+    if (stopping) {
+      child?.kill("SIGKILL");
+      return;
+    }
     stopping = true;
     log.info("supervisor stopping", { signal: sig });
     if (child && child.exitCode === null) child.kill(sig);
-    const hard = setTimeout(() => process.exit(0), 10_000);
-    hard.unref();
+    // No time limit: the runner sends its last frames and runs the agents'
+    // shutdown hooks. The service or container manager has a limit of its own.
     // Queued error reports (a rollback, a crash loop) go out before the supervisor ends.
     if (child) void exitOf(child).then(() => exitAfterFlush(0));
     else exitAfterFlush(0);
@@ -182,6 +190,7 @@ export async function supervise(home: Home, log: Logger, ownCli: string, deps: S
       crashes = 0;
       continue;
     }
+    if (crashes >= CRASH_LIMIT && deps.failOnCrashes) throw new Error(`the runner keeps crashing on start (exit code ${code})`);
     await sleep(5000);
   }
 }

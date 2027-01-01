@@ -478,7 +478,7 @@ async function main() {
       // Started directly (a container's command, a service of 0.4.x) nothing
       // could swap versions, so a runner that takes updates supervises itself.
       if (process.env.ACP_WEB_PROXY_SUPERVISED === "1" || readUpdateSettings(homeOf(args)).mode === "off") return runRunner(homeOf(args), log);
-      return supervise(homeOf(args), log, realpathSync(fileURLToPath(import.meta.url)));
+      return supervise(homeOf(args), log, realpathSync(fileURLToPath(import.meta.url)), { failOnCrashes: true });
     case "supervise":
       return supervise(homeOf(args), log, realpathSync(fileURLToPath(import.meta.url)));
     case "status":

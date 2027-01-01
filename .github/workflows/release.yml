@@ -1,5 +1,7 @@
 # Release: every merge to main ships. X.Y is the one in package.json, Z the
-# number of commits on main. Runners install from the source of a tag's commit
+# number of commits on the branch. A merge to staging makes a pre-release
+# vX.Y.Z-staging.N the same way (channel staging, N = number of the CI run).
+# Runners install from the source of a tag's commit
 # and report the version in its package.json, so the tag names a release commit:
 # the tested commit plus that version. It is only pushed as a tag; main changes
 # through pull requests alone, and no key may push to it. Then smoke-test the
@@ -10,9 +12,7 @@
 #
 # Called by ci.yml only:
 #   - `release`           push to main, or a CI workflow_dispatch on main
-#                         with release=true (how a Dependabot merge, made with
-#                         GITHUB_TOKEN and so without a push run, gets
-#                         released), after `full-suite` passed in the same
+#                         with release=true after `full-suite` passed in the same
 #                         run; publish: true. One release at a time
 #                         (concurrency group in ci.yml).
 #   - `release (dry run)` PR labelled `full-ci` or a CI workflow_dispatch;
@@ -30,6 +30,12 @@ on:
         description: Tag and create the GitHub release. false = dry run.
         type: boolean
         required: true
+      channel:
+        description: >-
+          stable = release vX.Y.Z of main; staging = pre-release vX.Y.Z-staging.N
+          of staging. Whoever follows the latest release never sees a pre-release.
+        type: string
+        default: stable
 
 jobs:
   release:
@@ -43,20 +49,25 @@ jobs:
 
       - name: Pick the commit to release
         if: inputs.publish
+        env:
+          BRANCH: ${{ inputs.channel == 'staging' && 'staging' || 'main' }}
+          # What tags of this channel look like.
+          TAGS: ${{ inputs.channel == 'staging' && '^v[0-9.]+-staging\.[0-9]+$' || '^v[0-9]+\.[0-9]+\.[0-9]+$' }}
         run: |
-          git fetch --no-tags origin main
-          tip=$(git rev-parse origin/main)
-          # A release commit must be on main: carrier runs whatever the tag names.
+          git fetch --no-tags origin "$BRANCH"
+          tip=$(git rev-parse FETCH_HEAD)
+          # A release commit must be on its branch: carrier runs whatever the tag names.
           if ! git merge-base --is-ancestor "$GITHUB_SHA" "$tip"; then
-            echo "::error::$GITHUB_SHA is not on main"; exit 1
+            echo "::error::$GITHUB_SHA is not on $BRANCH"; exit 1
           fi
           # Two merges close together: the newer commit's own run, queued behind
           # this one, releases both.
           if [ "$tip" != "$GITHUB_SHA" ]; then
-            echo "::notice::main moved past $GITHUB_SHA; the newer commit's run releases it"
+            echo "::notice::$BRANCH moved past $GITHUB_SHA; the newer commit's run releases it"
             echo "SKIP=true" >> "$GITHUB_ENV"
           # The tag names the release commit, whose parent is the tested one.
-          elif git for-each-ref --format='%(parent)' 'refs/tags/v*' | grep -qx "$tip"; then
+          elif git for-each-ref --format='%(refname:short) %(parent)' 'refs/tags/v*' \
+            | awk -v tip="$tip" '$2 == tip { print $1 }' | grep -Eq "$TAGS"; then
             echo "::notice::$tip is released already"
             echo "SKIP=true" >> "$GITHUB_ENV"
           fi
@@ -72,9 +83,10 @@ jobs:
         id: version
         env:
           PUBLISH: ${{ inputs.publish }}
+          SUFFIX: ${{ inputs.channel == 'staging' && format('-staging.{0}', github.run_number) || '' }}
         run: |
           base=$(node -p 'require("./package.json").version.split(".").slice(0, 2).join(".")')
-          version="$base.$(git rev-list --count HEAD)"
+          version="$base.$(git rev-list --count HEAD)$SUFFIX"
           want="v$version"
           if git rev-parse -q --verify "refs/tags/$want" >/dev/null; then
             if [ "$PUBLISH" = true ]; then
@@ -129,10 +141,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           COMMIT: ${{ steps.version.outputs.commit }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           git tag "$TAG" "$COMMIT"
           git push origin "refs/tags/$TAG"
-          gh release create "$TAG" --verify-tag --generate-notes \
+          if [ "$CHANNEL" = staging ]; then
+            args=(--prerelease)
+          else
+            # Without a start tag GitHub compares with the newest staging build.
+            args=(--generate-notes --notes-start-tag "$(gh release view --json tagName --jq .tagName)")
+          fi
+          gh release create "$TAG" --verify-tag "${args[@]}" \
             --notes "Commit: \`$COMMIT\`
 
           Carrier operators: set this version with

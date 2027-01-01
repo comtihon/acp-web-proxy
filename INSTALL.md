@@ -13,7 +13,7 @@ to carrier" and gives you a carrier URL.
 3. Run, with the URL the user gave you:
 
    ```bash
-   npx -y github:comtihon/acp-web-proxy install <carrier url>
+   npx -y github:comtihon/acp-web-proxy#main install <carrier url>
    ```
 
    It returns right away and prints an **approval number** and where to enter it.

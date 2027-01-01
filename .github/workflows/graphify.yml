@@ -5,7 +5,7 @@
 # graphify-out/ (graph.json, GRAPH_REPORT.md, manifest + AST cache for incremental
 # updates, ARTIFACT.json). <version> is the repo version at the built commit.
 #
-# push to main             kind "append": restore the newest graph-branch graph (clean or
+# push to staging          kind "append": restore the newest graph-branch graph (clean or
 #                            append), update it incrementally with tree-sitter AST only
 #                            (no LLM, no API key), upload. First run: AST-only build.
 #   workflow_dispatch        mode "append" as above, or mode "clean": full from-scratch
@@ -20,7 +20,7 @@ name: graphify
 
 on:
   push:
-    branches: [main]
+    branches: [staging]
   pull_request:
     paths:
       - .github/workflows/graphify.yml
@@ -51,7 +51,7 @@ concurrency:
 env:
   GRAPHIFY_VERSION: "0.9.132"
   GRAPHIFY_QUERY_LOG_DISABLE: "1"
-  GRAPH_BRANCH: main
+  GRAPH_BRANCH: staging
 
 jobs:
   graph:

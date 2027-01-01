@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 env:
-  GRAPH_BRANCH: main
+  GRAPH_BRANCH: staging
 
 permissions:
   contents: read

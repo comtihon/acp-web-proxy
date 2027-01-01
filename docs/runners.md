@@ -250,6 +250,12 @@ until the directory was trusted), and a `sandbox_mode` in your `config.toml`
 stays. The value wins over `approvals_reviewer` in `config.toml`: remove it to
 let Codex review. `INITIAL_AGENT_MODE` overrides your sandbox setting too.
 
+In a container the adapter comes with the image: unlike an update of
+acp-web-proxy, a newer image does change the adapter of an existing runner. The
+Codex image sets `CODEX_CONFIG` itself, so this also holds for a `config.yaml`
+that does not name it. To let Codex review there, set `CODEX_CONFIG: '{}'` in
+the agent's `env`.
+
 ## Updates
 
 Carrier decides **which** version of acp-web-proxy a runner runs; the machine

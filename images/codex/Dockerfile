@@ -22,4 +22,8 @@ RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
 
 COPY images/codex/config.yaml /etc/acp-web-proxy/config.yaml
 ENV CODEX_HOME=/home/node/.codex CODEX_PATH=/usr/local/bin/codex
+# The client approves risky actions, not Codex itself. Here and not only in
+# config.yaml, because a mounted config, or a runner's from an older image, may
+# not say it. An agent's own `env` in config.yaml wins.
+ENV CODEX_CONFIG='{"approvals_reviewer":"user"}'
 USER node

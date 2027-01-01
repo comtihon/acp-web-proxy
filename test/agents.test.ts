@@ -14,6 +14,13 @@ function pathWith(...commands: string[]): NodeJS.ProcessEnv {
   return { PATH: dir, PATHEXT: ".CMD" };
 }
 
+describe("the Codex image", () => {
+  it("lets the client approve whatever config.yaml is used", () => {
+    const dockerfile = readFileSync(new URL("../images/codex/Dockerfile", import.meta.url), "utf8");
+    expect(dockerfile).toMatch(new RegExp(`^ENV CODEX_CONFIG='${ASKS_USER.CODEX_CONFIG}'\\r?$`, "m"));
+  });
+});
+
 describe("detecting agents", () => {
   it("runs Codex through the maintained adapter when only its CLI is installed", () => {
     expect(detectAgents(undefined, pathWith("codex"))).toEqual({

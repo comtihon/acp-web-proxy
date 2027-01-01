@@ -11,12 +11,14 @@ ARG BASE_IMAGE=acp-web-proxy:agent-base
 FROM ${BASE_IMAGE}
 
 # The adapter drives a Codex binary: at least the `minimumCodexVersion` of its
-# package.json, best the version it depends on. Its own copy (~440 MB, version
-# range) is left out with --omit=optional; CODEX_PATH names the pinned one.
+# package.json, best the version it depends on. CODEX_PATH names the pinned one;
+# the adapter's own copy (~430 MB, version range) is removed, because a global
+# install brings it in spite of --omit=optional.
 ARG CODEX_VERSION=0.180.0
 ARG CODEX_ACP_VERSION=2.18.0
 RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
-    && npm install -g --omit=optional "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+    && npm install -g "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+    && rm -r "$(npm root -g)/@agentclientprotocol/codex-acp/node_modules/@openai" \
     && npm cache clean --force \
     && install -d -o node -g node /home/node/.codex
 

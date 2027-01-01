@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -271,6 +271,38 @@ describe("supervisor", () => {
     expect(readVersions(h).current).toMatchObject({ sha: SHA_A });
     expect(h.readJson(resultFile(h))).toMatchObject({ state: "failed", sha: SHA_B });
   });
+
+  it("fails, when asked to, once the only version keeps crashing", async () => {
+    const r = runners(home(), ["process.exit(1)", "process.exit(1)", "process.exit(7)"]);
+    const deps = { spawnRunner: r.spawnRunner, sleep: quick, maxStarts: 9, failOnCrashes: true };
+    await expect(supervise(home(), silentLogger, "/own/cli.js", deps)).rejects.toThrow("keeps crashing on start (exit code 7)");
+    expect(r.started).toHaveLength(3);
+  });
+
+  // Windows has no signals to stop with.
+  it.skipIf(process.platform === "win32")("waits for a runner that takes long to stop", async () => {
+    const h = home();
+    const runner = join(h.dir, "slow.mjs");
+    const done = join(h.dir, "done");
+    writeFileSync(
+      runner,
+      `import { writeFileSync } from "node:fs";
+      setInterval(() => {}, 1000);
+      process.on("SIGTERM", () => setTimeout(() => { writeFileSync(${JSON.stringify(done)}, ""); process.exit(0); }, 11_000));
+      writeFileSync(${JSON.stringify(connectedFile(h))}, "");`,
+    );
+    writeVersions(h, { current: { cli: runner, sha: SHA_A } });
+    const cli = resolve(__dirname, "../dist/cli.js");
+    const supervisor = spawn(process.execPath, [cli, "supervise", "--home", h.dir], { stdio: "ignore" });
+    const exited = new Promise((resolve) => supervisor.once("exit", resolve));
+    await vi.waitFor(() => expect(existsSync(connectedFile(h))).toBe(true), 10_000);
+    supervisor.kill("SIGTERM");
+    // Stopping a launchd service can signal twice.
+    await new Promise((r) => setTimeout(r, 500));
+    supervisor.kill("SIGTERM");
+    await exited;
+    expect(existsSync(done)).toBe(true);
+  }, 30_000);
 });
 
 describe("dial: carrier asks for an update", () => {

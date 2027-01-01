@@ -239,6 +239,8 @@ and stays up across updates. When carrier sends `_proxy/update {ref, sha}`:
    registers with carrier within `verify_timeout_s`; otherwise it stops it and
    starts the previous version again (rollback). A version that keeps crashing
    right after start is replaced by the one before it the same way.
+   Without one before it the service goes on trying, while a directly started
+   `run` exits with an error, so that a container's restart policy sees it.
 5. Progress goes to carrier as `_proxy/update_status`: `waiting`,
    `installing`, `restarting`, then `done` or `failed` (with `error`), the last
    one sent by whichever version comes up.
@@ -249,7 +251,8 @@ and the previous build; older ones are removed. Running `install` again resets
 to the globally installed version.
 
 `acp-web-proxy status` shows the running version and commit and the update
-mode. A runner started with `run` directly (not by the supervisor, e.g. a
+mode. `run` started directly (a container's command) supervises itself unless
+`updates.mode` is `off`. A runner before that change started with `run` (e.g. a
 service installed by 0.4.x) refuses updates: run `install` once more.
 
 ### Releases

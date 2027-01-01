@@ -12,8 +12,9 @@ Both build on the `agent-base` target of the root [`Dockerfile`](../Dockerfile):
 the proxy built from this checkout, `git`, `openssh-client`, `ripgrep`, and
 `tini` as PID 1. They run as `node` (uid 1000) in `/workspace`. Agent versions
 are pinned with build args (`CLAUDE_CODE_VERSION`, `CLAUDE_AGENT_ACP_VERSION`,
-`CODEX_VERSION`, `CODEX_ACP_VERSION`); the image is the version, so nothing
-updates itself inside a container.
+`CODEX_VERSION`, `CODEX_ACP_VERSION`); they never update
+themselves inside a container. The proxy does in runner mode, when carrier asks
+([below](#updates)).
 
 ## Build
 
@@ -80,17 +81,37 @@ once with a persistent volume there, then run:
 ```bash
 # once: prints an approval number; approve it in carrier (Runners → Approve device)
 docker run -it -v runner-home:/var/lib/acp-web-proxy acp-web-proxy:claude \
-  install https://carrier.example.com --agents claude --no-service --no-global --updates off --wait
+  install https://carrier.example.com --agents claude --no-service --no-global --wait
 # then, as long as you like
 docker run -d -v runner-home:/var/lib/acp-web-proxy -e CLAUDE_CODE_OAUTH_TOKEN acp-web-proxy:claude run
 ```
 
-`--updates off`: carrier cannot replace the proxy inside an image; ship a new
-image instead. On a platform without volumes (Cloud Run) store the three files
+On a platform without volumes (Cloud Run) store the three files
 of the enrolled home (`config.yaml`, `credentials.json`, `device-key.json`) as
-secrets and mount them at `/var/lib/acp-web-proxy`. The runner holds no
+secrets, mount them at `/var/lib/acp-web-proxy` and enroll with `--updates off`:
+an installed version would be lost with the container. The runner holds no
 inbound port, but it has to stay up: on Cloud Run use one always-on instance
 with CPU always allocated (or a worker pool).
+
+### Updates
+
+The proxy updates itself in a container as on any other machine
+([runners.md](runners.md#updates)): carrier names a release, and the proxy
+installs it while its agents are idle and rolls back if it does not connect.
+This needs:
+
+- the writable volume at `/var/lib/acp-web-proxy`: new versions go to
+  `versions/` there and survive a recreated container;
+- an image built with `ACP_WEB_PROXY_COMMIT` (see [Build](#build)), so carrier
+  can tell which release it runs;
+- network access to GitHub and the npm registry, and about 1.3 GB of memory for
+  the build at its peak.
+
+The installed version is started even when a later image has a newer proxy; to
+prefer the image, delete `versions.json` in the home. The agent CLI and its
+adapter still need a new image. To update by new images only, enroll with
+`--updates off`; a container enrolled that way earlier changes with
+`updates.mode: carrier` in its `config.yaml` and a restart.
 
 Steps run in `~/carrier-workspaces/<run_id>`, which a container loses on
 restart: give the agent carrier's `s3` addon so the workspace is restored and

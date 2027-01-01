@@ -14,7 +14,7 @@ import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, norma
 import { Home, type Status } from "./home.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
 import { deviceKeyFile, RUNNER_AUTOCLEAN_DAYS, runRunner } from "./runner.js";
-import { supervise } from "./supervisor.js";
+import { readUpdateSettings, supervise } from "./supervisor.js";
 import { BUILD } from "./buildinfo.js";
 import { pruneVersions, readVersions, updateSettings, writeVersions } from "./update.js";
 import { DeviceKey, type PublicJwk } from "./broker.js";
@@ -475,7 +475,10 @@ async function main() {
     case "install":
       return install(args);
     case "run":
-      return runRunner(homeOf(args), log);
+      // Started directly (a container's command, a service of 0.4.x) nothing
+      // could swap versions, so a runner that takes updates supervises itself.
+      if (process.env.ACP_WEB_PROXY_SUPERVISED === "1" || readUpdateSettings(homeOf(args)).mode === "off") return runRunner(homeOf(args), log);
+      return supervise(homeOf(args), log, realpathSync(fileURLToPath(import.meta.url)), { failOnCrashes: true });
     case "supervise":
       return supervise(homeOf(args), log, realpathSync(fileURLToPath(import.meta.url)));
     case "status":

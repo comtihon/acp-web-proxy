@@ -9,7 +9,7 @@ import { loadConfig, normalizeConfig, type ProxyConfig } from "./config.js";
 import { createLogger, type Logger } from "./log.js";
 import { closeWithDeadline, ConnectionRegistry, startServer } from "./server.js";
 import { startDial, VERSION } from "./dial.js";
-import { detectAgents, KNOWN_AGENTS } from "./agents.js";
+import { detectAgents, KNOWN_AGENTS, type AgentCommands } from "./agents.js";
 import { createEnrollment, discoverCarrier, enrollmentRequest, formatCode, normalizeUrl, selfRevoke } from "./enroll.js";
 import { Home, type Status } from "./home.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
@@ -230,7 +230,7 @@ function existingAutoclean(home: Home): unknown {
 export function writeRunnerConfig(
   home: Home,
   carrierUrl: string,
-  agents: Record<string, { command: string[] }>,
+  agents: AgentCommands,
   deviceKey?: string,
   updates?: Record<string, unknown>,
   sentry?: Record<string, unknown>,

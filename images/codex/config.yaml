@@ -9,3 +9,4 @@ agents:
   codex:
     command: [codex-acp]
     cwd: /workspace
+    env: {CODEX_CONFIG: '{"approvals_reviewer":"user"}'}   # the client approves risky actions, not Codex itself

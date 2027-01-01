@@ -9,7 +9,9 @@ to carrier" and gives you a carrier URL.
    nvm) and confirm with the user before installing system packages.
 2. At least one coding agent should be installed and logged in: `claude`
    (Claude Code), `codex` or `gemini`. If none is, tell the user; don't log in
-   for them.
+   for them. If `npm ls -g @zed-industries/codex-acp` finds that package, tell the
+   user it is deprecated and would be used for Codex; replace it if they agree
+   ([docs/runners.md](docs/runners.md#codex-adapter)).
 3. Run, with the URL the user gave you:
 
    ```bash

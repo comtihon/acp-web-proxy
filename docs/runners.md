@@ -19,7 +19,9 @@ npx -y github:comtihon/acp-web-proxy#main install https://carrier.example.com
 
 1. finds carrier's API (the URL may be the API or the carrier-bridge UI, whose
    `config.js` names the API);
-2. detects local agents (`claude` → `claude-agent-acp`, `codex` → `codex-acp`);
+2. detects local agents (`claude` → `claude-agent-acp`, `codex` → `codex-acp`).
+   An adapter on PATH is used as it is, otherwise it runs through `npx`
+   ([Codex adapter](#codex-adapter));
 3. installs itself globally when run from an `npx` cache, so the service has a
    stable path;
 4. writes `config.yaml` into the home directory (below) and starts a user
@@ -199,6 +201,61 @@ To sign in, run `claude auth login` or `codex login` on the machine as the user
 that runs acp-web-proxy, with the agent's `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
 if `config.yaml` sets one. The next check notices.
 
+## Codex adapter
+
+Codex runs through `@agentclientprotocol/codex-acp`. The package used before,
+`@zed-industries/codex-acp`, is deprecated, gets no updates and does not report
+the account's quota. Updating acp-web-proxy does **not** change the adapter of an
+installed runner: the command is in the machine's `config.yaml`, which only you
+change. What to do depends on the `command` of `agents.codex` there:
+
+- `[npx, -y, "@zed-industries/codex-acp"]`: replace the package name with
+  `@agentclientprotocol/codex-acp` and restart the service. (Running
+  `acp-web-proxy install <url>` again does both, but writes the whole `agents`
+  section anew.)
+- `[codex-acp]`: the global package decides. Both packages install a command of
+  that name, so remove the old one first; the config stays as it is:
+
+  ```bash
+  npm ls -g @zed-industries/codex-acp     # is it the old one?
+  npm uninstall -g @zed-industries/codex-acp
+  npm install -g @agentclientprotocol/codex-acp
+  ```
+
+In both cases add this to `agents.codex`, so that you are asked before risky
+actions as before (new installs and the image have it):
+
+```yaml
+    env: {CODEX_CONFIG: '{"approvals_reviewer":"user"}'}
+```
+
+`install` prefers a `codex-acp` on PATH too and cannot tell the two apart by
+name: with the old one installed, a new runner uses it until it is replaced.
+
+What is different for a client:
+
+| | `@zed-industries` 0.16.0 | `@agentclientprotocol` 2.18.0 |
+|---|---|---|
+| Codex | built in (0.137) | its own `@openai/codex` (^0.180.0, a download of several hundred MB at the first start), or the one in `CODEX_PATH` |
+| `authenticate` methods | `chatgpt`, `codex-api-key`, `openai-api-key` | `chat-gpt`, `api-key` (`CODEX_API_KEY`, then `OPENAI_API_KEY`); some only for clients that support them |
+| Session modes | `read-only`, `auto`, `full-access` | `read-only`, `workspace-write`, `agent`, `agent-full-access`, and permission profiles |
+| Config options | `mode`, `model`, `reasoning_effort` | the same, and `fast-mode` |
+| Quota | not reported | `quota/status`, `quota/status_update` |
+| Usage limit | error `-32603` | error `-32003` ([Usage limits](#usage-limits)) |
+
+Without the `CODEX_CONFIG` above, a new session starts in `agent`, where Codex
+reviews actions itself and asks the client less often. With it, a directory
+without Codex settings starts in `workspace-write` (the old adapter: `read-only`
+until the directory was trusted), and a `sandbox_mode` in your `config.toml`
+stays. The value wins over `approvals_reviewer` in `config.toml`: remove it to
+let Codex review. `INITIAL_AGENT_MODE` overrides your sandbox setting too.
+
+In a container the adapter comes with the image: unlike an update of
+acp-web-proxy, a newer image does change the adapter of an existing runner. The
+Codex image sets `CODEX_CONFIG` itself, so this also holds for a `config.yaml`
+that does not name it. To let Codex review there, set `CODEX_CONFIG: '{}'` in
+the agent's `env`.
+
 ## Updates
 
 Carrier decides **which** version of acp-web-proxy a runner runs; the machine
@@ -375,6 +432,10 @@ reloads it with `session/load` when the connection is gone). Signals used:
 - Claude (`claude-agent-acp`): `usage_update._meta["_claude/rateLimit"]`
   (`status`, `resetsAt`, `rateLimitType`) and the `session/prompt` error
   (`-32603`, message `Internal error: You've hit your limit · resets 3pm (Europe/Berlin)`).
-- Codex (`codex-acp`): `session/prompt` error `-32603` with
+- Codex (`@agentclientprotocol/codex-acp`): `quota/status_update` with every
+  window of the account, and the `session/prompt` error `-32003` with Codex's
+  text as message and, when known, `data.poolId`, `data.meterId` and
+  `data.resetsAt`.
+- Codex (the deprecated `@zed-industries/codex-acp`): `session/prompt` error `-32603` with
   `data.codex_error_info: "usage_limit_exceeded"` and `data.message`
   `"… Try again at 3:42 PM."` (runner-local time; the runner reports `tz`).

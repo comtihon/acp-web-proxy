@@ -220,5 +220,10 @@ describe("proxy integration", () => {
     const out = await gitCredentialHelper("get", GET, { [GIT_CREDENTIALS_FILE_ENV]: info.gitCredentialsFile });
     expect(out).toContain("password=ghs_unit_test_token");
     expect(carrier.seen[0].headers["x-carrier-agent-token"]).toBe("pod-token");
+    // Going on with the session without naming the grant again keeps it.
+    await call(3, "session/resume", { mcpServers: [] });
+    expect(JSON.parse(readFileSync(info.gitCredentialsFile, "utf8"))).toEqual(source);
+    await call(4, "session/new", { mcpServers: [] });
+    expect(existsSync(info.gitCredentialsFile)).toBe(false);
   });
 });
